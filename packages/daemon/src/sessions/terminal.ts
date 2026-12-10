@@ -7,7 +7,7 @@ import { readJson, writeFileAtomic } from '../util/files.ts';
 import { isRecord } from '../util/guards.ts';
 import { EventLog } from './event-log.ts';
 import { Fanout } from './fanout.ts';
-import { ScreenWorker, type ScreenHandle } from './screen.ts';
+import { ScreenWorker, type ScreenHandle, type ScreenSnapshot } from './screen.ts';
 import type { LiveSession, PersistedSession, SessionHost, Subscriber } from './types.ts';
 import type { ProcessRoot } from '../agents/types.ts';
 
@@ -16,6 +16,19 @@ const FLUSH_CHARS = 256 * 1024;
 const PREVIEW_MS = 400;
 const KILL_GRACE_MS = 2000;
 const RESTORE_SEQ_MARGIN = 100_000;
+
+/** Signals the process group `proc` leads (a PTY's shell starts a session of its own), else `proc` alone. */
+function signalGroup(proc: Bun.Subprocess, sig: NodeJS.Signals): void {
+  try {
+    process.kill(-proc.pid, sig);
+  } catch {
+    try {
+      proc.kill(sig);
+    } catch {
+      // already gone
+    }
+  }
+}
 
 export interface TerminalDeps {
   host: SessionHost;
@@ -28,12 +41,6 @@ export interface TerminalSpawn {
   env: Record<string, string>;
   cols: number;
   rows: number;
-}
-
-interface SavedScreen {
-  cols: number;
-  rows: number;
-  data: string;
 }
 
 export class TerminalSession implements LiveSession {
@@ -53,7 +60,7 @@ export class TerminalSession implements LiveSession {
   private exitCode: number | null = null;
   private exited = false;
   /** Screen of a terminal that ended in a previous daemon run. */
-  private saved: Promise<SavedScreen | undefined> | undefined;
+  private saved: Promise<ScreenSnapshot | undefined> | undefined;
   private readonly command: string | undefined;
 
   private constructor(
@@ -211,16 +218,18 @@ export class TerminalSession implements LiveSession {
   // ------------------------------------------------------------ snapshot
 
   private async saveScreen(): Promise<void> {
-    const screen = this.screen;
-    if (screen === undefined) return;
-    const saved: SavedScreen = { cols: this.cols, rows: this.rows, data: await screen.snapshot() };
+    const saved = await this.screen?.snapshot();
+    if (saved !== undefined) await this.keepScreen(saved);
+  }
+
+  private async keepScreen(saved: ScreenSnapshot): Promise<void> {
     this.saved = Promise.resolve(saved);
     await writeFileAtomic(this.screenPath, JSON.stringify(saved)).catch((err: unknown) =>
       log.warn(`could not save terminal screen ${this.info.id}`, err),
     );
   }
 
-  private loadSaved(): Promise<SavedScreen | undefined> {
+  private loadSaved(): Promise<ScreenSnapshot | undefined> {
     this.saved ??= readJson(this.screenPath).then((v) =>
       isRecord(v) &&
       typeof v['data'] === 'string' &&
@@ -242,17 +251,18 @@ export class TerminalSession implements LiveSession {
     }
     // The worker answers after parsing everything written before the request,
     // so the snapshot corresponds to exactly `at`; replay whatever came since.
+    // Its size is the one it was serialized at: a resize while it is being made
+    // would otherwise send it with a size its lines do not wrap at.
     const at = this.seq;
-    const screen = this.screen;
-    const saved = screen === undefined ? await this.loadSaved() : undefined;
-    const data = saved?.data ?? (await screen?.snapshot()) ?? '';
+    const { cols, rows } = this;
+    const shot = await (this.screen === undefined ? this.loadSaved() : this.screen.snapshot());
     const snapshot: ServerMessage = {
       t: 'term.snapshot',
       sessionId: this.info.id,
       seq: at,
-      cols: saved?.cols ?? this.cols,
-      rows: saved?.rows ?? this.rows,
-      data,
+      cols: shot?.cols ?? cols,
+      rows: shot?.rows ?? rows,
+      data: shot?.data ?? '',
     };
     if (!this.fanout.sendTo(sub, JSON.stringify(snapshot))) return;
     const after = this.log.since(at, this.seq) ?? [];
@@ -300,6 +310,21 @@ export class TerminalSession implements LiveSession {
     this.screen?.resize(cols, rows);
   }
 
+  /**
+   * Forget the scrollback and the lines above the cursor's, as the device that
+   * asked did on its own screen: whoever opens the terminal next starts there.
+   */
+  clear(): void {
+    this.flushOutput();
+    if (this.screen !== undefined) {
+      this.screen.clear();
+      if (this.exited) void this.saveScreen();
+    } else if (this.exited) {
+      // Ended in an earlier run: only its saved screen is left.
+      void this.keepScreen({ cols: this.cols, rows: this.rows, data: '' });
+    }
+  }
+
   rename(title: string): void {
     this.info.title = title;
     this.titleLocked = true;
@@ -337,9 +362,11 @@ export class TerminalSession implements LiveSession {
     const proc = this.proc;
     if (proc !== undefined && proc.exitCode === null && proc.signalCode === null) {
       // Closing the PTY hangs up the whole session (foreground jobs included).
+      // The shell leads its own process group: what it started there, without
+      // job control (a terminal's command), goes with it.
       proc.terminal?.close();
-      proc.kill('SIGHUP');
-      const timer = setTimeout(() => proc.kill('SIGKILL'), KILL_GRACE_MS);
+      signalGroup(proc, 'SIGHUP');
+      const timer = setTimeout(() => signalGroup(proc, 'SIGKILL'), KILL_GRACE_MS);
       await proc.exited;
       clearTimeout(timer);
     }

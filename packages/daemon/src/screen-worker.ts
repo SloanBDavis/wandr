@@ -40,21 +40,30 @@ function handle(m: ScreenRequest): void {
     return;
   }
   const screen = screens.get(m.id);
+  // Parsing is asynchronous: everything but writes waits its turn behind the
+  // writes before it (an empty write's callback), so output is parsed at the
+  // size it was written for and a snapshot is at the size it reports.
   switch (m.op) {
     case 'write':
       screen?.term.write(m.data, () => post({ op: 'ack', id: m.id, chars: m.data.length }));
       return;
     case 'resize':
-      screen?.term.resize(m.cols, m.rows);
+      screen?.term.write('', () => screen.term.resize(m.cols, m.rows));
       return;
     case 'snapshot':
       if (screen === undefined) post({ op: 'reply', req: m.req, text: '' });
       else
-        screen.term.write('', () => post({ op: 'reply', req: m.req, text: screen.serializer.serialize() }));
+        screen.term.write('', () => {
+          const { term, serializer } = screen;
+          post({ op: 'screen', req: m.req, data: serializer.serialize(), cols: term.cols, rows: term.rows });
+        });
       return;
     case 'preview':
       if (screen === undefined) post({ op: 'reply', req: m.req, text: '' });
       else screen.term.write('', () => post({ op: 'reply', req: m.req, text: lastLine(screen.term) }));
+      return;
+    case 'clear':
+      screen?.term.write('', () => screen.term.clear());
       return;
     case 'close':
       screen?.term.dispose();

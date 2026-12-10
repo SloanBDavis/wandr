@@ -4,7 +4,7 @@
  */
 import { SCREEN_WORKER_URL } from '../config.ts';
 import { log } from '../log.ts';
-import { isScreenEvent, type ScreenEvent, type ScreenRequest } from '../screen-protocol.ts';
+import { isScreenEvent, type ScreenEvent, type ScreenReply, type ScreenRequest } from '../screen-protocol.ts';
 
 /**
  * Safety valve for endless floods (`yes`): the PTY cannot be paused, so when
@@ -14,6 +14,34 @@ import { isScreenEvent, type ScreenEvent, type ScreenRequest } from '../screen-p
 const BACKLOG_HIGH = 16_000_000;
 const BACKLOG_LOW = 1_000_000;
 const DROP_TAIL = 256_000;
+
+/** Ends any escape sequence the screen was in the middle of when output was skipped. */
+const CANCEL = '\x18';
+
+/** A terminal's screen + scrollback, serialized, and the size it is laid out for. */
+export interface ScreenSnapshot {
+  cols: number;
+  rows: number;
+  data: string;
+}
+
+/**
+ * The last DROP_TAIL or so characters of `data`, starting where no escape
+ * sequence (a color, a cursor move, a title) can be cut in half: after a line
+ * break, else at the start of a sequence, else at least not inside a character.
+ */
+function keepTail(data: string): string {
+  if (data.length <= DROP_TAIL) return data;
+  const from = data.length - DROP_TAIL;
+  const nl = data.indexOf('\n', from);
+  if (nl !== -1) return data.slice(nl + 1);
+  // An ESC followed by `\` ends a string sequence rather than starting one.
+  for (let i = data.indexOf('\x1b', from); i !== -1; i = data.indexOf('\x1b', i + 1)) {
+    if (data[i + 1] !== '\\') return data.slice(i);
+  }
+  const code = data.charCodeAt(from);
+  return data.slice(code >= 0xdc00 && code <= 0xdfff ? from + 1 : from);
+}
 
 export class ScreenHandle {
   private backlog = 0;
@@ -28,13 +56,13 @@ export class ScreenHandle {
 
   write(data: string): void {
     if (this.dropping) {
-      this.tail = (this.tail + data).slice(-DROP_TAIL);
+      this.tail = keepTail(this.tail + data);
       return;
     }
     if (this.backlog > BACKLOG_HIGH) {
       log.debug(`screen ${this.id} is behind by ${this.backlog} chars; skipping ahead`);
       this.dropping = true;
-      this.tail = data.slice(-DROP_TAIL);
+      this.tail = keepTail(data);
       return;
     }
     this.backlog += data.length;
@@ -48,7 +76,8 @@ export class ScreenHandle {
       this.dropping = false;
       const tail = this.tail;
       this.tail = '';
-      if (tail !== '') this.write(tail);
+      // The last chunk fed before the gap may have ended inside a sequence.
+      this.write(CANCEL + tail);
     }
   }
 
@@ -56,13 +85,20 @@ export class ScreenHandle {
     this.host.post({ op: 'resize', id: this.id, cols, rows });
   }
 
-  /** Serialized screen + scrollback, reflecting everything written so far. */
-  snapshot(): Promise<string> {
-    return this.host.request((req) => ({ op: 'snapshot', id: this.id, req }));
+  /** Serialized screen + scrollback, reflecting everything written so far; none once the worker is gone. */
+  async snapshot(): Promise<ScreenSnapshot | undefined> {
+    const ev = await this.host.request((req) => ({ op: 'snapshot', id: this.id, req }));
+    return ev?.op === 'screen' ? { cols: ev.cols, rows: ev.rows, data: ev.data } : undefined;
   }
 
-  preview(): Promise<string> {
-    return this.host.request((req) => ({ op: 'preview', id: this.id, req }));
+  async preview(): Promise<string> {
+    const ev = await this.host.request((req) => ({ op: 'preview', id: this.id, req }));
+    return ev?.op === 'reply' ? ev.text : '';
+  }
+
+  /** Forget the scrollback and what is above the cursor's line, after everything written so far. */
+  clear(): void {
+    this.host.post({ op: 'clear', id: this.id });
   }
 
   close(): void {
@@ -75,7 +111,7 @@ export class ScreenWorker {
   private static instance: ScreenWorker | undefined;
   private readonly worker: Worker;
   private readonly handles = new Map<string, ScreenHandle>();
-  private readonly replies = new Map<number, (text: string) => void>();
+  private readonly replies = new Map<number, (ev: ScreenReply | undefined) => void>();
   private nextReq = 0;
   private dead = false;
 
@@ -87,7 +123,7 @@ export class ScreenWorker {
     this.worker.addEventListener('error', (e) => {
       log.error(`screen worker crashed: ${e.message}; terminal snapshots are unavailable`);
       this.dead = true;
-      for (const resolve of this.replies.values()) resolve('');
+      for (const resolve of this.replies.values()) resolve(undefined);
       this.replies.clear();
     });
   }
@@ -111,12 +147,12 @@ export class ScreenWorker {
     if (!this.dead) this.worker.postMessage(msg, []);
   }
 
-  /** @internal */
-  request(build: (req: number) => ScreenRequest): Promise<string> {
-    if (this.dead) return Promise.resolve('');
+  /** @internal Resolves with the worker's answer, or undefined once the worker is gone. */
+  request(build: (req: number) => ScreenRequest): Promise<ScreenReply | undefined> {
+    if (this.dead) return Promise.resolve(undefined);
     this.nextReq += 1;
     const req = this.nextReq;
-    const { promise, resolve } = Promise.withResolvers<string>();
+    const { promise, resolve } = Promise.withResolvers<ScreenReply | undefined>();
     this.replies.set(req, resolve);
     this.post(build(req));
     return promise;
@@ -135,10 +171,11 @@ export class ScreenWorker {
       case 'title':
         this.handles.get(ev.id)?.onTitle(ev.title);
         return;
-      case 'reply': {
+      case 'reply':
+      case 'screen': {
         const resolve = this.replies.get(ev.req);
         this.replies.delete(ev.req);
-        resolve?.(ev.text);
+        resolve?.(ev);
         return;
       }
     }
