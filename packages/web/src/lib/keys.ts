@@ -7,12 +7,21 @@ export const isMac =
 export const MOD = isMac ? '⌘' : 'Ctrl';
 export const ALT = isMac ? '⌥' : 'Alt';
 export const SHIFT = isMac ? '⇧' : 'Shift';
+/** The Control key itself, on every platform. */
+export const CTRL = isMac ? '⌃' : 'Ctrl';
+
+/** Keys pressed together, as a label reads them: ⌃⇧tab on a Mac, Ctrl+Shift+tab elsewhere. */
+export const combo = (...keys: string[]): string => keys.join(isMac ? '' : '+');
+
+/** A text field (or the terminal): where keys are text, and ⌘⌫ deletes a line of it. */
+export function isTextField(t: EventTarget | null): boolean {
+  if (!(t instanceof HTMLElement)) return false;
+  return t.isContentEditable || t.matches('input, textarea, select') || t.closest('.xterm') !== null;
+}
 
 /** A key press aimed at a text field (or the terminal): letters and digits there are text. */
 export function isTyping(e: Event): boolean {
-  const t = e.target;
-  if (!(t instanceof HTMLElement)) return false;
-  return t.isContentEditable || t.matches('input, textarea, select') || t.closest('.xterm') !== null;
+  return isTextField(e.target);
 }
 
 /**

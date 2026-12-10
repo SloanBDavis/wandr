@@ -21,12 +21,22 @@ import {
 /**
  * Where a pane is: a new, not yet created chat, or a session (chat or
  * terminal). There is no stack: the sidebar switches between chats, so a
- * switch replaces the route instead of pushing a screen.
+ * switch replaces the route instead of pushing a screen. On a wide screen a
+ * chat's Changes (`changes`) and a document it wrote (`doc`, by its path) can
+ * have a tile of their own beside it (screens/tool-pane.tsx).
  */
-export type Route = { name: 'new' } | { name: 'session'; id: string };
+export type Route =
+  | { name: 'new' }
+  | { name: 'session'; id: string }
+  | { name: 'changes'; id: string }
+  | { name: 'doc'; id: string; path: string };
 
 export function routeHash(r: Route): string {
-  return r.name === 'new' ? '#/' : `#/s/${encodeURIComponent(r.id)}`;
+  if (r.name === 'new') return '#/';
+  const id = encodeURIComponent(r.id);
+  if (r.name === 'changes') return `#/changes/${id}`;
+  if (r.name === 'doc') return `#/doc/${id}/${encodeURIComponent(r.path)}`;
+  return `#/s/${id}`;
 }
 
 export function parseHash(hash: string): Route | null {
@@ -34,8 +44,15 @@ export function parseHash(hash: string): Route | null {
   if (path === '' || path === '/') return { name: 'new' };
   const m = /^\/s\/(.+)$/.exec(path);
   if (m?.[1]) return { name: 'session', id: decodeURIComponent(m[1]) };
+  const c = /^\/changes\/([^/]+)$/.exec(path);
+  if (c?.[1]) return { name: 'changes', id: decodeURIComponent(c[1]) };
+  const d = /^\/doc\/([^/]+)\/(.+)$/.exec(path);
+  if (d?.[1] && d[2]) return { name: 'doc', id: decodeURIComponent(d[1]), path: decodeURIComponent(d[2]) };
   return null;
 }
+
+/** The session a pane belongs to: its own, or the chat its Changes or document are of. */
+export const routeSession = (r: Route): string | undefined => (r.name === 'new' ? undefined : r.id);
 
 /**
  * The main area is one pane, or on a wide screen several (tiles), laid out
@@ -301,6 +318,19 @@ export function openStarted(id: string): void {
   commit(withRoute(layout.peek(), at.k, { name: 'session', id }), at.k);
 }
 
+/**
+ * A new chat (or `r`) in a tile of its own on the focused tile's `side`: right
+ * splits it side by side, bottom stacks the two. With every pane taken, nothing.
+ */
+export function openSplit(side: 'right' | 'bottom', r: Route = NEW): void {
+  const list = panes.peek();
+  const at = list.find((p) => same(p.r, r));
+  if (at) return commit(layout.peek(), at.k);
+  const f = focusKey();
+  if (f === undefined || list.length >= MAX_PANES) return;
+  splitPane(f, side, r);
+}
+
 /** A new pane for `r`: pane `k` splits, the new one on its `side`. */
 function splitPane(k: number, side: Side, r: Route): void {
   // New tiles: the ones put away are forgotten.
@@ -323,6 +353,12 @@ export function openBeside(r: Route, after = focused.peek()): void {
   const p = list[i];
   if (!p) return show(r);
   splitPane(p.k, besideSide(layoutOf(layout.peek()).tiles[i] ?? { x: 0, y: 0, w: 1, h: 1 }), r);
+}
+
+/** A chat's Changes or document in a tile beside the chat (or the focused tile, without it on screen). */
+export function openBesideChat(r: Route): void {
+  const chat = panes.peek().findIndex((p) => p.r.name === 'session' && p.r.id === routeSession(r));
+  openBeside(r, chat >= 0 ? chat : focused.peek());
 }
 
 /**
@@ -407,9 +443,9 @@ export function closePane(k: number): void {
 
 /** A chat that is gone (deleted, archived): its pane closes, or the only pane goes to a new chat. */
 export function closeSession(id: string): void {
-  const gone = (r: Route): boolean => r.name === 'session' && r.id === id;
-  const p = panes.peek().find((x) => gone(x.r));
-  if (p) closePane(p.k);
+  // Its Changes and documents go with it.
+  const gone = (r: Route): boolean => routeSession(r) === id;
+  for (const p of panes.peek().filter((x) => gone(x.r))) closePane(p.k);
   const saved = savedSplit.peek();
   if (saved && leaves(saved.tree).some(gone)) {
     const tree = removeLeaf(saved.tree, gone).tree;

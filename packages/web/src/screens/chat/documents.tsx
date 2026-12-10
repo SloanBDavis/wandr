@@ -2,8 +2,11 @@ import type { JSX } from 'preact';
 import type { Signal } from '@preact/signals';
 import type { ChatItem, ToolDetail } from '@wandr/protocol';
 import { client } from '../../lib/client';
+import { openBesideChat, route } from '../../lib/nav';
+import { ask, inMacApp } from '../../lib/shell';
 import { findDocument, sessions, type ChatState } from '../../lib/state';
 import { haptic } from '../../lib/util';
+import { wide } from '../../ui/drawer';
 import { GlassButton } from '../../ui/glass';
 import { Icon, Spinner } from '../../ui/icons';
 import { openSheet, toast } from '../../ui/overlay';
@@ -18,11 +21,27 @@ export const PROCEED = 'Proceed';
 export function openDocument(d: DocumentDetail): void {
   if (d.text === undefined) return;
   const text = d.text;
+  // On a wide screen it can have a tile beside the chat it is from (the focused one).
+  const r = route.peek();
+  const chat = wide.peek() && r.name === 'session' ? r.id : undefined;
   openSheet(
     (close) => (
       <>
         <div class="sheet-head">
-          <span class="glass-btn ghost" aria-hidden="true" />
+          {chat === undefined ? (
+            <span class="glass-btn ghost" aria-hidden="true" />
+          ) : (
+            <GlassButton
+              icon="split"
+              label="Open beside the chat"
+              iconSize={18}
+              testid="document-to-tile"
+              onClick={() => {
+                close();
+                openBesideChat({ name: 'doc', id: chat, path: d.path });
+              }}
+            />
+          )}
           <h2>{d.title}</h2>
           <GlassButton icon="close" label="Close" iconSize={18} onClick={close} testid="document-close" />
         </div>
@@ -36,11 +55,26 @@ export function openDocument(d: DocumentDetail): void {
   );
 }
 
-/** A link in the chat to a file on the computer: the document the agent wrote there, if this phone has it. */
+const away = (): void => toast('That file is on your computer', 'laptop');
+
+/** In the Mac app on the computer itself: the file in its own app (an older app does not know how). */
+async function openOnThisMac(path: string): Promise<void> {
+  try {
+    if ((await ask({ type: 'openFile', path })) !== true) away();
+  } catch {
+    away();
+  }
+}
+
+/**
+ * A link in the chat to a file on the computer: the document the agent wrote there, if this
+ * phone has it. In the Mac app on that computer, any other such file opens in its own app.
+ */
 export function openDocumentAt(path: string): void {
   const d = findDocument(path);
   if (d) openDocument(d);
-  else toast('That file is on your computer', 'laptop');
+  else if (inMacApp() && window['__wandrLocal'] === true) void openOnThisMac(path);
+  else away();
 }
 
 /**

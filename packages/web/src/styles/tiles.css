@@ -1,0 +1,49 @@
+/* Tiles on a wide screen: which one is focused, and the tiles that are not a session
+   (a chat's Changes or document, screens/tool-pane.tsx). */
+
+/* The focused tile, whatever it shows (a chat, a terminal, a browser, a mod's pane): a
+   thin line around it, over its contents, taking no clicks. Only with several tiles. */
+.panes.tiled > .pane.focused::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  border: 1.5px solid color-mix(in srgb, var(--label) 42%, transparent);
+  pointer-events: none;
+}
+
+/* The others step back a little: their header, whichever kind of header it is. */
+.panes.tiled > .pane:not(.focused) :is(.browser-bar, .tool-pane > .sheet-head) {
+  opacity: 0.62;
+}
+
+/* A sheet's view, filling a tile instead. */
+.tool-pane {
+  display: flex;
+  flex-direction: column;
+}
+
+.tool-pane > .sheet-head {
+  padding: 6px 10px 4px;
+  min-height: 48px;
+  border-bottom: 1px solid var(--sep);
+}
+
+.tool-pane > .sheet-head h2 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+}
+
+.tool-pane > .sheet-scroll {
+  padding-bottom: 16px;
+}
+
+.tool-pane-note {
+  display: grid;
+  place-items: center;
+  padding: 32px 16px;
+  color: var(--label-3);
+  font: 400 14px/1.4 var(--font);
+}
