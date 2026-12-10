@@ -120,9 +120,13 @@ export function mapThreadItem(
     case 'commandExecution': {
       const command = unwrapShell(str(item.command) ?? '');
       const exitCode = num(item.exitCode);
-      const prevOut = opts.prev?.kind === 'tool' ? opts.prev.output : undefined;
-      const raw = str(item.aggregatedOutput) ?? prevOut ?? '';
-      const { output, truncated } = truncateOutput(raw);
+      const prev = opts.prev?.kind === 'tool' ? opts.prev : undefined;
+      const all = str(item.aggregatedOutput);
+      // Without the whole output, what streamed in is kept as it is (truncated already).
+      const { output, truncated } =
+        all !== undefined
+          ? truncateOutput(all)
+          : { output: prev?.output ?? '', truncated: prev?.outputTruncated === true };
       const tool: ToolItem = {
         kind: 'tool',
         id,

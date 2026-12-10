@@ -47,12 +47,14 @@ import type {
   AgentEvents,
   AgentSession,
   AgentStartOptions,
+  McpServer,
   ProcessRoot,
 } from '../types.ts';
 import { fileChangeDetail, mapThreadItem, unwrapShell } from './map.ts';
 import { codexHome, listCodexResumable } from './history.ts';
 import { extractCodex, listCodexFiles } from './search.ts';
 import {
+  OutputBuffer,
   StatusTracker,
   arr,
   effortOptions,
@@ -196,6 +198,10 @@ class CodexSession implements AgentSession {
   private readonly items = new Map<string, ChatItem>();
   /** Sub-agent thread id -> the Task card of the call that started it. */
   private readonly subThreads = new Map<string, string>();
+  /** The last thing each sub-agent said, by its card: its report when nothing else gives one. */
+  private readonly subReports = new Map<string, string>();
+  /** Output of the commands running, as it streams in (the card shows it truncated). */
+  private readonly outputs = new Map<string, OutputBuffer>();
   private readonly pending = new Map<string, PendingRequest>();
   private readonly byRpc = new Map<string, string>();
   /** Cumulative thread token totals at the start of the current turn. */
@@ -257,11 +263,13 @@ class CodexSession implements AgentSession {
       });
       this.notify('initialized');
       const { approvalPolicy, sandbox } = policyFor(this.mode);
+      const config = mcpConfig(this.opts.mcpServers ?? []);
       const common = {
         cwd: this.opts.cwd,
         approvalPolicy,
         sandbox,
         ...(this.model ? { model: this.model } : {}),
+        ...(config ? { config } : {}),
       };
       const res = rec(
         resumeId ? await this.resumeThread(resumeId, common) : await this.call('thread/start', common),
@@ -380,55 +388,109 @@ class CodexSession implements AgentSession {
 
   private async loadHistory(threadId: string): Promise<void> {
     try {
-      // Newest first, a page at a time, until the start of the conversation (or a long way back).
-      const newestFirst: Rec[] = [];
-      let cursor: string | undefined;
-      for (let page = 0; page < HISTORY_PAGES; page++) {
-        const res = rec(
-          // oxlint-disable-next-line no-await-in-loop -- each page needs the cursor of the one before
-          await this.call('thread/turns/list', {
-            threadId,
-            itemsView: 'full',
-            sortDirection: 'desc',
-            limit: HISTORY_PAGE,
-            ...(cursor === undefined ? {} : { cursor }),
-          }),
-        );
-        const data = arr(res.data).map(rec);
-        newestFirst.push(...data);
-        cursor = str(res.nextCursor);
-        if (cursor === undefined || data.length === 0) break;
-      }
-      const turns = newestFirst.toReversed();
-      for (const turn of turns) {
-        const started = (num(turn.startedAt) ?? 0) * 1000;
-        for (const it of arr(turn.items)) {
-          const ts = num(rec(it).startedAtMs) ?? (started || Date.now());
-          const mapped = mapThreadItem(it, this.opts.cwd, { ts, history: true });
-          if (mapped) {
-            this.attachImages(rec(it), mapped);
-            if (mapped.kind === 'tool' && mapped.status === 'running') mapped.status = 'error';
-            this.items.set(mapped.id, mapped);
-            this.events.upsert(mapped);
+      await this.loadThread(threadId, undefined);
+      // The sub-agents' own threads, inside their cards (and theirs, inside theirs).
+      const loaded = new Set<string>();
+      for (;;) {
+        const next = [...this.subThreads].filter(([t]) => !loaded.has(t));
+        if (next.length === 0) break;
+        for (const [thread, cardId] of next) {
+          loaded.add(thread);
+          try {
+            // oxlint-disable-next-line no-await-in-loop -- few, and nested ones are found in each
+            await this.loadThread(thread, cardId);
+          } catch {
+            // Not kept, or not readable: the card still says what it was asked and answered.
           }
         }
-        const status = str(turn.status);
-        if (status && status !== 'inProgress') {
-          const err = str(rec(turn.error).message);
-          this.events.upsert({
-            kind: 'turn',
-            id: `turn:${str(turn.id) ?? randomUUID()}`,
-            ts: (num(turn.completedAt) ?? 0) * 1000 || Date.now(),
-            outcome:
-              status === 'completed' ? 'completed' : status === 'interrupted' ? 'interrupted' : 'error',
-            ...(num(turn.durationMs) !== undefined ? { durationMs: num(turn.durationMs) } : {}),
-            ...(err ? { error: err } : {}),
-          });
-        }
       }
+      // Whatever the old app-server ran is over: a card nothing said the end of is done.
+      for (const cardId of new Set(this.subThreads.values())) this.endSubagent(cardId, 'done');
     } catch (e) {
       this.notice('warn', `Could not load the past conversation: ${errorMessage(e)}`);
     }
+  }
+
+  /** The past turns of a thread: the conversation's, or a sub-agent's (inside its card, `parentId`). */
+  private async loadThread(threadId: string, parentId: string | undefined): Promise<void> {
+    // Newest first, a page at a time, until the start of the conversation (or a long way back).
+    const newestFirst: Rec[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < HISTORY_PAGES; page++) {
+      const res = rec(
+        // oxlint-disable-next-line no-await-in-loop -- each page needs the cursor of the one before
+        await this.call('thread/turns/list', {
+          threadId,
+          itemsView: 'full',
+          sortDirection: 'desc',
+          limit: HISTORY_PAGE,
+          ...(cursor === undefined ? {} : { cursor }),
+        }),
+      );
+      const data = arr(res.data).map(rec);
+      newestFirst.push(...data);
+      cursor = str(res.nextCursor);
+      if (cursor === undefined || data.length === 0) break;
+    }
+    for (const turn of newestFirst.toReversed()) {
+      const started = (num(turn.startedAt) ?? 0) * 1000;
+      for (const it of arr(turn.items).map(rec)) {
+        // A call about a sub-agent seen starting tells its card how it went; no row of its own.
+        if (it.type === 'collabAgentToolCall' && it.tool !== 'spawnAgent' && this.onCollab(it)) continue;
+        const ts = num(it.startedAtMs) ?? (started || Date.now());
+        const mapped = mapThreadItem(it, this.opts.cwd, { ts, history: true });
+        if (!mapped) continue;
+        if (parentId !== undefined) {
+          if (mapped.kind !== 'tool' && mapped.kind !== 'text' && mapped.kind !== 'thinking') continue;
+          if (mapped.kind === 'text' && mapped.text.trim()) this.subReports.set(parentId, mapped.text);
+          mapped.parentId = mapped.kind === 'tool' ? (mapped.parentId ?? parentId) : parentId;
+        }
+        this.attachImages(it, mapped);
+        if (mapped.kind === 'tool' && mapped.status === 'running') mapped.status = 'error';
+        this.upsertItem(mapped);
+        if (it.tool === 'spawnAgent') this.onCollab(it);
+      }
+      const status = str(turn.status);
+      if (parentId === undefined && status && status !== 'inProgress') {
+        const err = str(rec(turn.error).message);
+        this.events.upsert({
+          kind: 'turn',
+          id: `turn:${str(turn.id) ?? randomUUID()}`,
+          ts: (num(turn.completedAt) ?? 0) * 1000 || Date.now(),
+          outcome: status === 'completed' ? 'completed' : status === 'interrupted' ? 'interrupted' : 'error',
+          ...(num(turn.durationMs) !== undefined ? { durationMs: num(turn.durationMs) } : {}),
+          ...(err ? { error: err } : {}),
+        });
+      }
+    }
+  }
+
+  /** A sub-agent's card ends (its thread's turn ended): with its last message, unless a call gave its report. */
+  private endSubagent(cardId: string, status: ToolStatus): void {
+    const card = this.items.get(cardId);
+    if (card?.kind !== 'tool' || card.status !== 'running') return;
+    const report = card.output ? undefined : this.subReports.get(cardId);
+    const out = report === undefined ? undefined : truncateOutput(report);
+    this.upsertItem({
+      ...card,
+      status,
+      ...(out ? { output: out.output, ...(out.truncated ? { outputTruncated: true } : {}) } : {}),
+    });
+  }
+
+  /** A command's output streamed in: the card shows all of it, or its head and its tail. */
+  private appendOutput(itemId: string | undefined, delta: string | undefined): void {
+    const cur = itemId ? this.items.get(itemId) : undefined;
+    if (!itemId || cur?.kind !== 'tool' || !delta) return;
+    let buf = this.outputs.get(itemId);
+    if (buf === undefined) {
+      buf = new OutputBuffer();
+      if (cur.output && !cur.outputTruncated) buf.append(cur.output);
+      this.outputs.set(itemId, buf);
+    }
+    buf.append(delta);
+    const { output, truncated } = buf.view();
+    this.upsertItem({ ...cur, output, ...(truncated ? { outputTruncated: true } : {}) });
   }
 
   private onExit(
@@ -621,28 +683,51 @@ class CodexSession implements AgentSession {
         const mapped = mapThreadItem(it, this.opts.cwd, { prev, ts: Date.now(), history: false });
         if (!mapped || (mapped.kind !== 'tool' && mapped.kind !== 'text' && mapped.kind !== 'thinking'))
           return;
-        // Messages arrive whole when they complete: no half-written rows inside the card.
+        if (method === 'item/completed') this.outputs.delete(id);
+        // Messages show once they have words (deltas, or the whole message when it completes).
         if (mapped.kind !== 'tool') {
           if (method !== 'item/completed' || mapped.text === '') return;
           mapped.streaming = false;
+          if (mapped.kind === 'text' && mapped.text.trim()) this.subReports.set(parentId, mapped.text);
         }
         if (prev?.kind === 'tool' && mapped.kind === 'tool' && prev.images) mapped.images = prev.images;
+        if (method === 'item/completed') this.attachImages(it, mapped);
         this.upsertItem({
           ...mapped,
           parentId: mapped.kind === 'tool' ? (mapped.parentId ?? parentId) : parentId,
         });
+        if (it.tool === 'spawnAgent') this.onCollab(it);
         return;
       }
-      case 'item/commandExecution/outputDelta': {
+      case 'item/agentMessage/delta':
+        this.appendText(str(p.itemId), str(p.delta), 'text', parentId);
+        return;
+      case 'item/reasoning/summaryTextDelta':
+      case 'item/reasoning/textDelta':
+        this.appendText(str(p.itemId), str(p.delta), 'thinking', parentId);
+        return;
+      case 'item/reasoning/summaryPartAdded': {
         const id = str(p.itemId);
         const cur = id ? this.items.get(id) : undefined;
-        if (cur?.kind !== 'tool') return;
-        const { output, truncated } = truncateOutput((cur.output ?? '') + (str(p.delta) ?? ''));
-        this.upsertItem({ ...cur, output, ...(truncated ? { outputTruncated: true } : {}) });
+        if (cur?.kind === 'thinking' && cur.text) this.appendText(id, '\n\n', 'thinking', parentId);
         return;
       }
+      case 'item/commandExecution/outputDelta':
+        this.appendOutput(str(p.itemId), str(p.delta));
+        return;
+      case 'turn/started': {
+        // Woken again (sendInput): its card runs again.
+        const card = this.items.get(parentId);
+        if (card?.kind === 'tool' && card.status !== 'running')
+          this.upsertItem({ ...card, status: 'running' });
+        return;
+      }
+      case 'turn/completed':
+        // Its turn is over: its card too, whether or not the conversation waited for it.
+        this.endSubagent(parentId, str(rec(p.turn).status) === 'failed' ? 'error' : 'done');
+        return;
       default:
-        return; // the sub-agent's turns, token counts and deltas are its own
+        return; // the sub-agent's token counts are its own
     }
   }
 
@@ -688,7 +773,10 @@ class CodexSession implements AgentSession {
           mapped.status = prev?.kind === 'tool' && prev.status !== 'running' ? prev.status : 'running';
           if (prev?.kind === 'tool' && prev.output !== undefined) mapped.output = prev.output;
         }
-        if (method === 'item/completed') this.attachImages(it, mapped);
+        if (method === 'item/completed') {
+          this.attachImages(it, mapped);
+          this.outputs.delete(id);
+        }
         this.upsertItem(mapped);
         if (it.type === 'collabAgentToolCall') this.onCollab(it);
         return;
@@ -708,15 +796,9 @@ class CodexSession implements AgentSession {
       }
       case 'item/plan/delta':
         return; // the completed plan item carries the full text
-      case 'item/commandExecution/outputDelta': {
-        const id = str(p.itemId);
-        const cur = id ? this.items.get(id) : undefined;
-        if (cur?.kind !== 'tool') return;
-        const raw = (cur.output ?? '') + (str(p.delta) ?? '');
-        const { output, truncated } = truncateOutput(raw);
-        this.upsertItem({ ...cur, output, ...(truncated ? { outputTruncated: true } : {}) });
+      case 'item/commandExecution/outputDelta':
+        this.appendOutput(str(p.itemId), str(p.delta));
         return;
-      }
       case 'turn/plan/updated': {
         const todos = arr(p.plan)
           .map(rec)
@@ -751,6 +833,8 @@ class CodexSession implements AgentSession {
           const tokens = num(last.totalTokens);
           const window = num(rec(p.tokenUsage).modelContextWindow);
           this.context = { ...(tokens ? { tokens } : {}), ...(window ? { window } : {}) };
+          // How full the context is, as the turn goes (the turn's footer says it again at the end).
+          if (tokens && window) this.events.meta({ context: { tokens, window } });
         }
         if (this.tokensAtTurnStart === null) {
           const last = rec(rec(p.tokenUsage).last);
@@ -811,7 +895,12 @@ class CodexSession implements AgentSession {
     }
   }
 
-  private appendText(itemId: string | undefined, delta: string | undefined, kind: 'text' | 'thinking'): void {
+  private appendText(
+    itemId: string | undefined,
+    delta: string | undefined,
+    kind: 'text' | 'thinking',
+    parentId?: string,
+  ): void {
     if (!itemId || !delta) return;
     const cur = this.items.get(itemId);
     if (cur && (cur.kind === 'text' || cur.kind === 'thinking')) {
@@ -819,7 +908,14 @@ class CodexSession implements AgentSession {
       this.events.delta(itemId, delta);
       return;
     }
-    const item: ChatItem = { kind, id: itemId, ts: Date.now(), text: delta, streaming: true };
+    const item: ChatItem = {
+      kind,
+      id: itemId,
+      ts: Date.now(),
+      text: delta,
+      streaming: true,
+      ...(parentId !== undefined ? { parentId } : {}),
+    };
     this.upsertItem(item);
   }
 
@@ -839,6 +935,10 @@ class CodexSession implements AgentSession {
 
   private finishOpenItems(outcome: 'completed' | 'interrupted' | 'error'): void {
     for (const item of this.items.values()) {
+      // A sub-agent the conversation did not wait for writes on after the turn.
+      const parent = item.kind === 'text' || item.kind === 'thinking' ? item.parentId : undefined;
+      const parentCard = parent === undefined ? undefined : this.items.get(parent);
+      if (outcome === 'completed' && parentCard?.kind === 'tool' && parentCard.status === 'running') continue;
       if ((item.kind === 'text' || item.kind === 'thinking') && item.streaming) {
         this.upsertItem({ ...item, streaming: false });
       } else if (item.kind === 'tool' && item.status === 'running' && outcome !== 'completed') {
@@ -1246,6 +1346,21 @@ class CodexSession implements AgentSession {
     const id = key ? `notice:${key}:${this.turnId ?? 'idle'}` : `notice:${++this.noticeSeq}:${Date.now()}`;
     this.events.upsert({ kind: 'notice', id, ts: Date.now(), level, text });
   }
+}
+
+/**
+ * The MCP servers wandr gives the agent, as config overrides of thread/start and
+ * thread/resume: one dotted key per server (`mcp_servers.<name>`), so the servers of the
+ * user's own config.toml stay.
+ */
+function mcpConfig(servers: McpServer[]): Rec | undefined {
+  if (servers.length === 0) return undefined;
+  return Object.fromEntries(
+    servers.map((s) => [
+      `mcp_servers.${s.name.replace(/[^\w-]/g, '_')}`,
+      { command: s.command, args: s.args, env: s.env },
+    ]),
+  );
 }
 
 /** Ask a short-lived app-server for its model list (works without credentials). */
