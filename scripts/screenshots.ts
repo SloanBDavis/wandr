@@ -98,9 +98,13 @@ async function unfold(page: Page): Promise<void> {
   await page.locator('[data-testid="work-toggle"][aria-expanded="false"]').first().click();
 }
 
-/** Opens the last tool card whose row mentions `title` (a diff shows its patch). */
+/** Opens the last tool card whose row mentions `title` (a diff shows its patch), unfolding the steps it is in. */
 async function openTool(page: Page, title: string): Promise<void> {
-  await page.getByTestId('chat-item-tool').filter({ hasText: title }).last().locator('.tool-head').click();
+  const tool = page.getByTestId('chat-item-tool').filter({ hasText: title }).last();
+  const folded = page.locator('[data-testid="work-toggle"][aria-expanded="false"]');
+  // oxlint-disable-next-line no-await-in-loop -- one fold at a time, until the card is there
+  while ((await tool.count()) === 0 && (await folded.count()) > 0) await folded.last().click();
+  await tool.locator('.tool-head').click();
 }
 
 const SHOTS: Shot[] = [
