@@ -435,9 +435,19 @@ final class WandrUITests: XCTestCase {
       // The ring sits in the composer's bar; where exactly depends on the layout, so it is
       // found by what it shows (its percentage) rather than by an offset from the send button.
       XCTAssertTrue(pageSays("21%", within: 30), "no context ring after a turn")
-      let pct = app.webViews.descendants(matching: .staticText)
-        .matching(NSPredicate(format: "value == %@ OR label == %@", "21%", "21%")).firstMatch
-      XCTAssertTrue(pct.waitForExistence(timeout: 5), "the context ring's percentage is not in the page")
+      let pct = app.webViews.descendants(matching: .any)
+        .matching(
+          NSPredicate(
+            format: "value == %@ OR label == %@ OR title BEGINSWITH %@", "21%", "21%", "Context:")
+        ).firstMatch
+      let found = pct.waitForExistence(timeout: 5)
+      if !found {
+        for line in app.webViews.firstMatch.debugDescription.split(separator: "\n")
+        where line.contains("21%") || line.contains("Context") {
+          print("PCDIAG \(line)")
+        }
+      }
+      XCTAssertTrue(found, "the context ring's percentage is not in the page")
       // A point fixed to the window: pointing at the ring hides the percentage it was found by.
       let window = app.windows.firstMatch
       let origin = window.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
