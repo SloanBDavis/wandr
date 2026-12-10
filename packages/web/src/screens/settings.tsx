@@ -25,6 +25,7 @@ import { conn, host, isDemo } from '../lib/state';
 import { creds, settings, updateSettings, type ThemePref } from '../lib/storage';
 import { haptic, isStandalone } from '../lib/util';
 import { APP_VERSION, SOURCE_URL } from '../lib/version';
+import { density, desktop, setDensity } from '../ui/drawer';
 import { GlassButton } from '../ui/glass';
 import { Glyph, agentGlyph } from '../ui/glyph';
 import { Icon, Spinner } from '../ui/icons';
@@ -434,6 +435,31 @@ function Works({ ok, label, testid }: { ok: boolean; label: string; testid: stri
   );
 }
 
+/** On a computer: a desktop app's compact sizes, or the phone's roomier ones. Kept on this device. */
+function DensityRow(): JSX.Element {
+  return (
+    <div class="cell static">
+      <span class="cell-icon">
+        <Icon name="list" size={17} stroke={2.1} />
+      </span>
+      <span class="cell-main cell-title">Density</span>
+      <fieldset class="segmented density-seg" aria-label="Density">
+        {(['compact', 'comfortable'] as const).map((d) => (
+          <button
+            key={d}
+            type="button"
+            aria-pressed={density.value === d}
+            data-testid={`density-${d}`}
+            onClick={() => setDensity(d)}
+          >
+            {d === 'compact' ? 'Compact' : 'Comfortable'}
+          </button>
+        ))}
+      </fieldset>
+    </div>
+  );
+}
+
 /**
  * "This computer": how the phone reaches it and what that allows, what you
  * can run there, and the few preferences there are. Opened from the host name
@@ -594,6 +620,7 @@ export default function ComputerSheet({ close }: { close: () => void }): JSX.Ele
                 ))}
               </fieldset>
             </div>
+            {desktop.value && <DensityRow />}
             <div class="cell static">
               <span class="cell-icon">
                 <Icon name="textSize" size={18} stroke={2} />

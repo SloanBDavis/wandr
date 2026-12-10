@@ -13,6 +13,7 @@
 /* Phone: the sidebar is a floating glass drawer from the left. */
 .narrow > .sidebar {
   --glass-tint: var(--glass-tint-opaque);
+  --sb-bg: var(--glass-solid);
   position: absolute;
   z-index: 60;
   top: calc(var(--safe-top) + 6px);
@@ -125,30 +126,32 @@
   outline: none;
 }
 
-@media (min-width: 900px) {
-  .app {
-    left: 0;
-    right: 0;
-    width: auto;
-    margin-left: 0;
-    top: 0;
-    height: 100dvh;
-    max-height: none;
-    border-radius: 0;
-    box-shadow: none;
-  }
-  .wide .chat-screen .transcript,
-  .wide .chat-screen .chat-empty {
-    max-width: 780px;
-    margin-left: auto;
-    margin-right: auto;
-  }
-  .wide .chat-screen .dock {
-    left: 50%;
-    right: auto;
-    width: min(780px, calc(100% - 40px));
-    transform: translateX(-50%);
-  }
+/* Two columns (ui/drawer.tsx: from 900 points, or 680 on a computer): the whole window,
+   never the phone-sized card. Weightless, so the Mac app's own frame still wins. */
+:where(:root.layout-wide) .app {
+  left: 0;
+  right: 0;
+  width: auto;
+  margin-left: 0;
+  top: 0;
+  height: 100dvh;
+  max-height: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.wide .chat-screen .transcript,
+.wide .chat-screen .chat-empty {
+  max-width: 780px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.wide .chat-screen .dock {
+  left: 50%;
+  right: auto;
+  width: min(780px, calc(100% - 40px));
+  transform: translateX(-50%);
 }
 
 /* ------------------------------------------------------------ sidebar content */
@@ -326,6 +329,75 @@
 
 .sb-row.active {
   background: var(--selection);
+}
+
+/* On a computer a row's tints are solid colours (the sidebar's, a little toward the text), so
+   its buttons below can sit on exactly the row's colour. */
+:root.desktop .sidebar {
+  --sb-hover: color-mix(in srgb, var(--label) 5%, var(--sb-bg, var(--bg-grouped)));
+  --sb-selected: color-mix(in srgb, var(--label) 8%, var(--sb-bg, var(--bg-grouped)));
+}
+
+:root.desktop .sb-row.active {
+  background: var(--sb-selected);
+}
+
+/* The pointer on a row, or on its buttons (beside it, in the same swipe content). */
+@media (hover: hover) {
+  .sb-row:hover:not(.active),
+  .swipe-content:hover > .sb-row:not(.active),
+  .sb-host:hover {
+    background: var(--sb-hover, var(--fill-3));
+  }
+}
+
+/* A row's actions under the pointer (screens/sidebar.tsx), at its end on the row's colour, so
+   the title runs out under them. */
+.sb-actions {
+  --row-bg: var(--sb-hover);
+  position: absolute;
+  z-index: 1;
+  top: 1px;
+  bottom: 1px;
+  right: 6px;
+  display: none;
+  align-items: center;
+  gap: 1px;
+  padding-left: 14px;
+  background: linear-gradient(to right, transparent, var(--row-bg) 14px);
+  pointer-events: none;
+}
+
+.sb-actions button {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--label-2);
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.sb-actions button:hover {
+  background: var(--chip-pressed);
+  color: var(--label);
+}
+
+@media (hover: hover) {
+  .swipe-content:hover > .sb-actions {
+    display: flex;
+    pointer-events: auto;
+  }
+}
+
+.swipe-content:has(> .sb-row.active) > .sb-actions {
+  --row-bg: var(--sb-selected);
 }
 
 .sb-glyph {
@@ -1030,10 +1102,6 @@ mark {
 /* The Mac app's window is this page with no title bar: the strip at the top is
    left empty for the window's buttons and for dragging it, and the page fills
    the rest at any width (never the phone-sized card of a browser window). */
-html.mac-app body {
-  background: var(--bg-grouped);
-}
-
 html.mac-app .app {
   top: 28px;
   right: 0;
@@ -1060,14 +1128,14 @@ html.mac-app .wide .topbar {
   top: 0;
 }
 
-html.mac-app .wide .chat-scroll {
+html.mac-app:not(.compact) .wide .chat-scroll {
   padding-top: 52px;
 }
 
-@media (min-width: 900px) {
-  html.mac-app body {
-    background: linear-gradient(to right, var(--bg-grouped) var(--sb-w, 320px), var(--bg) var(--sb-w, 320px));
-  }
+/* Under the strip: the sidebar's colour as wide as the column is (ui/drawer.tsx keeps --sb-w,
+   0 with no column), then the chat's. A narrow window is all chat, not a gray band over it. */
+html.mac-app body {
+  background: linear-gradient(to right, var(--bg-grouped) var(--sb-w, 0px), var(--bg) var(--sb-w, 0px));
 }
 
 /* Plain http to this computer itself is how the app talks to wandr: nothing to fix. */

@@ -1,85 +1,89 @@
-/* The app on a desktop: the Mac app's window, or a wide browser window. A
-   pointer and a big screen want smaller type and a transcript that reads as a
-   page: tool calls are quiet lines in the flow, not cards. Phones keep their
-   own sizes (touch targets, larger type). */
+/* The app on a computer: the Mac app's window, or a browser with a mouse or trackpad
+   (ui/drawer.tsx sets the classes on <html>):
 
-@media (min-width: 900px) {
-  .wide .chat-screen .transcript,
-  .wide .chat-screen .chat-empty {
-    max-width: 860px;
-  }
+     .layout-wide  two columns: from 900 points, or 680 on a computer
+     .desktop      a computer, at any width: hover states, a row's buttons under the pointer
+     .compact      a computer at the compact density (the default): a desktop app's sizes
 
-  .wide .chat-screen .dock {
-    width: min(860px, calc(100% - 48px));
-  }
+   A pointer and a big screen want smaller type and a transcript that reads as a page: tool
+   calls are quiet lines in the flow, not cards. Phones and tablets keep their own sizes
+   (touch targets, larger type) whatever their width. */
 
-  .wide .md {
-    font-size: 15px;
-    line-height: 1.6;
-  }
+.wide .chat-screen .transcript,
+.wide .chat-screen .chat-empty {
+  max-width: 860px;
+}
 
-  .wide .bubble {
-    padding: 8px 13px;
-    font-size: 15px;
-  }
+.wide .chat-screen .dock {
+  width: min(860px, calc(100% - 48px));
+}
 
-  .wide .composer-input {
-    font-size: 15px;
-  }
+.wide .md {
+  font-size: 15px;
+  line-height: 1.6;
+}
 
-  /* With a touch screen it stays 16px: iOS zooms the page into a focused field with smaller text. */
-  @media (any-pointer: coarse) {
-    .wide .composer-input {
-      font-size: 16px;
-    }
-  }
+.wide .bubble {
+  padding: 8px 13px;
+  font-size: 15px;
+}
 
-  .wide .sb-title {
-    font-size: 14px;
-  }
+.wide .composer-input {
+  font-size: 15px;
+}
 
-  /* Tool calls: one line each, a run of them a plain list. */
-  .wide .tool-group {
-    border-radius: 0;
-    background: none;
-    box-shadow: none;
-    overflow: visible;
+/* With a touch screen it stays 16px: iOS zooms the page into a focused field with smaller text. */
+@media (any-pointer: coarse) {
+  :root:not(.desktop) .wide .composer-input {
+    font-size: 16px;
   }
+}
 
-  .wide .tool-row + .tool-row,
-  .wide .tool-summary + .tool-row {
-    border-top: 0;
-  }
+.wide .sb-title {
+  font-size: 14px;
+}
 
-  .wide .tool-head,
-  .wide .tool-summary {
-    gap: 8px;
-    min-height: 30px;
-    padding: 3px 8px 3px 4px;
-    border-radius: 8px;
-    font-size: 14px;
-  }
+/* Tool calls: one line each, a run of them a plain list. */
+.wide .tool-group {
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  overflow: visible;
+}
 
-  .wide .tool-head:hover:not(:disabled),
-  .wide .tool-summary:hover {
-    background: var(--fill-3);
-  }
+.wide .tool-row + .tool-row,
+.wide .tool-summary + .tool-row {
+  border-top: 0;
+}
 
-  .wide .tool-head .tool-icon {
-    width: 20px;
-    height: 20px;
-    background: none;
-    color: var(--label-3);
-  }
+.wide .tool-head,
+.wide .tool-summary {
+  gap: 8px;
+  min-height: 30px;
+  padding: 3px 8px 3px 4px;
+  border-radius: 8px;
+  font-size: 14px;
+}
 
-  .wide .tool-head .tool-verb {
-    color: var(--label-2);
-    font-weight: 500;
-  }
+.wide .tool-head:hover:not(:disabled),
+.wide .tool-summary:hover {
+  background: var(--fill-3);
+}
 
-  .wide .tool-body {
-    margin-left: 28px;
-  }
+.wide .tool-head .tool-icon {
+  width: 20px;
+  height: 20px;
+  background: none;
+  color: var(--label-3);
+}
+
+.wide .tool-head .tool-verb {
+  color: var(--label-2);
+  font-weight: 500;
+}
+
+.wide .tool-body {
+  margin-left: 28px;
 }
 
 /* An allowed permission is the call that follows it in the transcript: saying
@@ -154,42 +158,54 @@
 /* ------------------------------------------------------------ sheets as dialogs */
 
 /* On a phone a sheet rises from the bottom and takes the screen's width. On a
-   desktop it is a dialog: centred, as wide as its content needs, no taller than
+   wide screen it is a dialog: centred, as wide as its content needs, no taller than
    the window allows. */
-@media (min-width: 900px) {
-  .sheet {
-    top: 50%;
-    right: auto;
-    bottom: auto;
-    left: 50%;
-    width: min(520px, calc(100% - 64px));
-    max-height: min(680px, calc(100% - 96px));
-    border-radius: 18px;
-    opacity: 0;
-    transform: translate(-50%, -48%) scale(0.98);
-    transition:
-      transform 220ms var(--ease-out),
-      opacity 160ms;
-  }
+:root.layout-wide .sheet {
+  top: 50%;
+  right: auto;
+  bottom: auto;
+  left: 50%;
+  width: min(520px, calc(100% - 64px));
+  max-height: min(680px, calc(100% - 96px));
+  border-radius: 18px;
+  opacity: 0;
+  transform: translate(-50%, -48%) scale(0.98);
+  transition:
+    transform 220ms var(--ease-out),
+    opacity 160ms;
+}
 
-  .sheet.sheet-large {
-    height: min(680px, calc(100% - 96px));
-  }
+:root.layout-wide .sheet.sheet-large {
+  height: min(680px, calc(100% - 96px));
+}
 
-  .sheet-layer.in .sheet {
-    opacity: 1;
-    transform: translate(-50%, -50%);
-  }
+:root.layout-wide .sheet-layer.in .sheet {
+  opacity: 1;
+  transform: translate(-50%, -50%);
+}
 
-  .sheet-layer.out .sheet {
-    opacity: 0;
-    transform: translate(-50%, -48%) scale(0.98);
-    transition-duration: 160ms;
-  }
+:root.layout-wide .sheet-layer.out .sheet {
+  opacity: 0;
+  transform: translate(-50%, -48%) scale(0.98);
+  transition-duration: 160ms;
+}
 
-  .sheet-grabber {
-    display: none;
-  }
+:root.layout-wide .sheet-grabber {
+  display: none;
+}
+
+/* What is read rather than set (a diff, a document, a page, a running command): as much of the
+   window as reads well, not a phone's width. */
+:root.desktop.layout-wide
+  .sheet:is(
+    [data-testid='changes-sheet'],
+    [data-testid='document-sheet'],
+    [data-testid='page-sheet'],
+    [data-testid='watch-sheet']
+  ) {
+  width: min(960px, calc(100% - 80px));
+  max-height: calc(100% - 80px);
+  height: min(900px, calc(100% - 80px));
 }
 
 /* ------------------------------------------------------------ copy a message */
@@ -200,31 +216,911 @@
   display: none;
 }
 
-@media (min-width: 900px) {
-  /* In the message's own flow, under its last line: a block does not paint outside itself. */
-  .msg-copy {
-    display: grid;
-    place-items: center;
-    width: 26px;
-    height: 26px;
-    margin: 2px 0 -6px -6px;
-    padding: 0;
-    border: 0;
-    border-radius: 8px;
-    background: none;
-    color: var(--label-3);
-    cursor: pointer;
-    opacity: 0;
-    transition: opacity 120ms;
+/* In the message's own flow, under its last line: a block does not paint outside itself. */
+:root:is(.layout-wide, .desktop) .msg-copy {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  margin: 2px 0 -6px -6px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--label-3);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms;
+}
+
+:root:is(.layout-wide, .desktop) .msg-text:hover .msg-copy,
+:root:is(.layout-wide, .desktop) .msg-copy:focus-visible {
+  opacity: 1;
+}
+
+:root:is(.layout-wide, .desktop) .msg-copy:hover {
+  background: var(--fill-3);
+  color: var(--label);
+}
+
+/* ------------------------------------------------------------ under the pointer */
+
+/* What can be clicked says so before it is: a quiet tint, the same everywhere. Laid over the
+   control's own fill as an image, so it works on glass, on chips and on plain rows alike. */
+@media (hover: hover) {
+  .glass-btn:hover:not(:disabled),
+  .glass-group > button:hover:not(:disabled),
+  .chip:hover,
+  .q-option:hover,
+  .jump:hover,
+  .tool-preview:hover,
+  .alert-btn:hover,
+  .btn-secondary:hover:not(:disabled),
+  button.cell:hover:not(:disabled),
+  a.cell:hover {
+    background-image: linear-gradient(var(--fill-3), var(--fill-3));
   }
 
-  .msg-text:hover .msg-copy,
-  .msg-copy:focus-visible {
-    opacity: 1;
-  }
-
-  .msg-copy:hover {
-    background: var(--fill-3);
+  .c-btn:hover:not(:disabled),
+  .code-copy:hover {
+    background-color: var(--chip-pressed);
     color: var(--label);
   }
+
+  .btn-primary:hover:not(:disabled),
+  .btn-danger:hover:not(:disabled),
+  .alert-btn.strong:hover,
+  .send-btn:hover:not(:disabled) {
+    opacity: 0.86;
+  }
+
+  .btn-plain:hover:not(:disabled) {
+    color: var(--label);
+  }
+
+  .menu-item:hover:not(:disabled),
+  .slash-item:hover {
+    background: var(--fill-2);
+  }
+
+  .git-file-head:hover,
+  .task-head:hover,
+  .thinking-head:hover,
+  .segmented button:hover:not([aria-pressed='true']) {
+    background-color: var(--fill-3);
+  }
+
+  .link-btn:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+}
+
+/* ------------------------------------------------------------ compact */
+
+/*
+ * A desktop app's sizes: 13px controls, 14px reading text, 28-30px buttons with 6-8px
+ * corners, a flat docked header, flat icon buttons, a narrower sidebar with single-height
+ * rows, small menus and dialogs, and short plain transitions (no overshoot, nothing grows
+ * under a click). Settings > Density turns it off for the phone's sizes.
+ */
+:root.compact {
+  --safe-top: 0px;
+  --safe-bottom: 0px;
+  --head-h: 38px;
+  --gutter: 14px;
+  --spring: cubic-bezier(0.2, 0, 0, 1);
+  --spring-bouncy: cubic-bezier(0.2, 0, 0, 1);
+  --t-press: 120ms;
+}
+
+:root.compact body {
+  font-size: 13px;
+}
+
+:root.compact :is(input, textarea) {
+  font-size: 13px;
+}
+
+/* Nothing grows or shrinks under a click: a tint says it was pressed. */
+:root.compact
+  :is(
+    .glass-btn,
+    .glass-group > button,
+    .btn,
+    .c-btn,
+    .chip,
+    .send-btn,
+    .alert-btn,
+    .ask-btn,
+    .q-option
+  ):active {
+  transform: none;
+}
+
+:root.compact :is(.perm-card, .q-card, .ask-bar) {
+  animation-duration: 160ms;
+}
+
+/* ---------------------------------------------- header */
+
+/* One flat bar docked at the top of each pane (as the browser panel's), not controls
+   floating over the chat with the chat fading out under them. */
+:root.compact .edge-fade {
+  display: none;
+}
+
+/* A phone-sized window opens its chats from the header's button: the touch strip at the left
+   edge would lie over that button and take its clicks. */
+:root.compact .edge-swipe {
+  display: none;
+}
+
+:root.compact .topbar {
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--head-h);
+  gap: 2px;
+  padding: 0 6px;
+  border-bottom: 0.5px solid var(--sep);
+  background: var(--bg);
+  pointer-events: auto;
+}
+
+:root.compact .grouped .topbar {
+  background: var(--bg-grouped);
+}
+
+:root.compact .topbar-title {
+  height: var(--head-h);
+  font-size: 13px;
+}
+
+:root.compact .topbar-title small {
+  font-size: 11px;
+}
+
+/* Flat icon buttons: an icon, a tint under the pointer. */
+:root.compact :is(.topbar, .sb-top-bar, .sheet-head, .viewer-bar) .glass-btn:not(.title-capsule),
+:root.compact .topbar .glass-group {
+  height: 28px;
+  border-radius: 7px;
+  background-color: transparent;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  color: var(--label-2);
+  font-size: 13px;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+:root.compact :is(.topbar, .sb-top-bar, .sheet-head) .glass-circle {
+  width: 28px;
+}
+
+:root.compact :is(.topbar, .sb-top-bar, .sheet-head) .glass-capsule:not(.title-capsule) {
+  padding: 0 10px;
+}
+
+:root.compact :is(.topbar, .sb-top-bar, .sheet-head) .glass-btn:not(.title-capsule) svg {
+  width: 16px;
+  height: 16px;
+}
+
+:root.compact :is(.topbar, .sb-top-bar, .sheet-head) .glass-btn:hover:not(:disabled) {
+  color: var(--label);
+}
+
+:root.compact .topbar .glass-group {
+  padding: 0 1px;
+}
+
+:root.compact .topbar .glass-group > button {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+}
+
+:root.compact .topbar .glass-group > button svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* The pane's title: plain text, a tint under the pointer. */
+:root.compact .topbar .title-capsule {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  background-color: transparent;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  gap: 1px;
+}
+
+:root.compact .title-main {
+  font-size: 13px;
+}
+
+:root.compact .title-sub {
+  font-size: 11px;
+}
+
+:root.compact .wide .title-capsule {
+  left: 72px;
+  right: 72px;
+  max-width: calc(100% - 144px);
+}
+
+/* The chat starts under the header rather than scrolling beneath it. */
+:root.compact .chat-scroll {
+  top: var(--head-h);
+  padding-top: 14px;
+}
+
+/* ---------------------------------------------- transcript */
+
+:root.compact .transcript {
+  gap: 12px;
+}
+
+:root.compact .md,
+:root.compact .wide .md {
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+:root.compact .bubble,
+:root.compact .wide .bubble {
+  padding: 7px 12px;
+  border-radius: 16px;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+:root.compact .chat-empty h2 {
+  font-size: 20px;
+}
+
+:root.compact .chat-empty p {
+  font-size: 13px;
+}
+
+:root.compact .wide .tool-head,
+:root.compact .wide .tool-summary {
+  min-height: 26px;
+  font-size: 13px;
+}
+
+:root.compact :is(.perm-card, .q-card) {
+  padding: 12px;
+  border-radius: 12px;
+}
+
+:root.compact .perm-head {
+  gap: 10px;
+}
+
+:root.compact .perm-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+}
+
+:root.compact .perm-title {
+  font-size: 14px;
+}
+
+:root.compact .perm-sub {
+  font-size: 12px;
+}
+
+:root.compact .perm-preview {
+  margin: 10px 0 12px;
+}
+
+:root.compact .perm-actions {
+  gap: 6px;
+}
+
+:root.compact .perm-feedback {
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+:root.compact .q-option {
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+:root.compact .ask-bar {
+  gap: 6px;
+  padding: 5px 5px 5px 8px;
+  border-radius: 12px;
+}
+
+:root.compact .ask-btn {
+  height: 28px;
+  min-width: 28px;
+  padding: 0 12px;
+  border-radius: 7px;
+  font-size: 13px;
+}
+
+:root.compact .ask-btn.deny {
+  padding: 0;
+}
+
+:root.compact .git-file-head {
+  gap: 8px;
+  min-height: 34px;
+  padding: 5px 10px;
+  font-size: 13px;
+}
+
+:root.compact .jump {
+  width: 30px;
+  height: 30px;
+  margin-left: -15px;
+  bottom: calc(var(--dock-h) + 14px);
+}
+
+/* ---------------------------------------------- composer */
+
+/* Docked at the foot of the chat: a plain box with a 12px corner on the window's own colour,
+   which runs under it to the bottom edge, so the chat does not show around it. */
+:root.compact .chat-screen .dock {
+  bottom: 12px;
+  gap: 6px;
+}
+
+:root.compact .chat-screen .dock::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  left: -100vw;
+  right: -100vw;
+  bottom: -12px;
+  height: 36px;
+  background: var(--bg);
+}
+
+:root.compact .composer {
+  gap: 6px;
+  padding: 8px 8px 8px 12px;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow:
+    0 0 0 0.5px var(--glass-rim),
+    0 1px 2px var(--glass-shadow-near),
+    0 6px 20px -10px var(--glass-shadow);
+}
+
+:root.compact .composer-main {
+  gap: 8px;
+}
+
+:root.compact .composer-input,
+:root.compact .wide .composer-input {
+  min-height: 24px;
+  padding: 3px 0 2px;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+:root.compact .composer-bar {
+  gap: 4px;
+  height: 24px;
+}
+
+:root.compact .chip {
+  height: 24px;
+  padding: 0 8px;
+  gap: 4px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+:root.compact .slash-chip {
+  width: 24px;
+  padding: 0;
+}
+
+:root.compact .c-btn,
+:root.compact .send-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+}
+
+:root.compact .c-btn svg,
+:root.compact .send-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+:root.compact .stop-square {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+}
+
+:root.compact :is(.running-strip, .preview-strip) {
+  border-radius: 10px;
+  font-size: 12px;
+}
+
+:root.compact :is(.running-chip, .preview-chip) {
+  padding: 4px 8px;
+  border-radius: 6px;
+}
+
+:root.compact .slash-palette {
+  border-radius: 10px;
+}
+
+:root.compact .slash-scroll {
+  padding: 4px;
+}
+
+:root.compact .slash-head {
+  padding: 6px 8px 3px;
+  font-size: 11px;
+}
+
+:root.compact .slash-item {
+  gap: 1px;
+  padding: 5px 8px;
+  border-radius: 6px;
+}
+
+:root.compact .slash-name {
+  font-size: 13px;
+}
+
+:root.compact .slash-desc {
+  font-size: 12px;
+}
+
+/* ---------------------------------------------- sidebar */
+
+:root.compact .wide .sb {
+  padding-top: 0;
+}
+
+:root.compact .narrow > .sidebar {
+  border-radius: 12px;
+}
+
+:root.compact .sb-top-bar {
+  height: var(--head-h);
+  gap: 2px;
+  padding: 0 6px;
+}
+
+:root.compact .sb-host {
+  gap: 6px;
+  padding: 3px 8px 3px 3px;
+  border-radius: 7px;
+  font-size: 12.5px;
+}
+
+:root.compact .sb-host-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+}
+
+:root.compact .sb-host-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+:root.compact .sb-search {
+  gap: 8px;
+  padding: 2px 8px 6px;
+}
+
+:root.compact .search-field {
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+}
+
+:root.compact .search-field svg {
+  width: 14px;
+  height: 14px;
+}
+
+:root.compact .search-field input {
+  font-size: 13px;
+}
+
+:root.compact .sb .demo-banner {
+  margin: 0 8px 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+:root.compact .sb .demo-banner .link-btn,
+:root.compact .sb-search .link-btn,
+:root.compact .sb-top-bar .link-btn {
+  font-size: 12.5px;
+}
+
+:root.compact .sb-scroll {
+  padding: 0 6px calc(var(--safe-bottom) + 12px);
+}
+
+:root.compact .sb-section + .sb-section {
+  margin-top: 6px;
+}
+
+:root.compact .sb-head {
+  margin: 8px 8px 3px;
+  font-size: 11px;
+  letter-spacing: 0.03em;
+}
+
+:root.compact .sb-empty {
+  margin: 14px 10px;
+  font-size: 12.5px;
+}
+
+:root.compact .sb .swipe {
+  border-radius: 7px;
+}
+
+:root.compact .sb-row {
+  gap: 8px;
+  min-height: 38px;
+  padding: 4px 8px;
+  border-radius: 7px;
+}
+
+:root.compact .sb-row.side {
+  min-height: 34px;
+  padding-left: 22px;
+}
+
+:root.compact .sb-main {
+  gap: 1px;
+}
+
+:root.compact .sb-title,
+:root.compact .wide .sb-title {
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+:root.compact .sb-time {
+  font-size: 11px;
+}
+
+:root.compact .sb-sub,
+:root.compact .sb-snippet {
+  font-size: 12px;
+}
+
+:root.compact .sb-sub .pill-attention {
+  padding: 2px 5px;
+  font-size: 9.5px;
+}
+
+:root.compact .filter-chips {
+  padding: 2px 2px 6px;
+}
+
+/* ---------------------------------------------- menus and dialogs */
+
+:root.compact .menu {
+  min-width: 200px;
+  padding: 4px;
+  border-radius: 10px;
+  transform: scale(0.98);
+  transition:
+    transform 120ms ease,
+    opacity 120ms ease;
+}
+
+:root.compact .menu-layer.in .menu {
+  transform: none;
+}
+
+:root.compact .menu-layer.out .menu {
+  transform: scale(0.98);
+  transition-duration: 100ms;
+}
+
+:root.compact .menu-scroll {
+  border-radius: 6px;
+}
+
+:root.compact .menu-section + .menu-section {
+  margin-top: 4px;
+  padding-top: 4px;
+}
+
+:root.compact .menu-title {
+  padding: 4px 8px 2px 30px;
+  font-size: 11.5px;
+}
+
+:root.compact .menu-item {
+  gap: 6px;
+  min-height: 28px;
+  padding: 4px 10px 4px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+:root.compact .menu-item.has-lead {
+  padding-left: 4px;
+}
+
+:root.compact .menu-lead {
+  width: 22px;
+  margin-right: 2px;
+}
+
+:root.compact .menu-item svg.icon {
+  width: 15px;
+  height: 15px;
+}
+
+:root.compact .menu-check {
+  width: 16px;
+}
+
+:root.compact .menu-label small {
+  font-size: 11.5px;
+}
+
+:root.compact .menu-switch {
+  width: 26px;
+  height: 16px;
+}
+
+:root.compact .menu-switch::after {
+  width: 12px;
+  height: 12px;
+  transition-duration: 140ms;
+}
+
+:root.compact .menu-switch.on::after {
+  transform: translateX(10px);
+}
+
+:root.compact .alert {
+  width: min(320px, calc(100% - 64px));
+  border-radius: 12px;
+  transform: translate(-50%, -50%) scale(0.98);
+  transition:
+    transform 120ms ease,
+    opacity 120ms ease;
+}
+
+:root.compact .alert-layer.in .alert {
+  transform: translate(-50%, -50%);
+}
+
+:root.compact .alert-layer.out .alert {
+  transform: translate(-50%, -50%) scale(0.98);
+}
+
+:root.compact .alert-body {
+  padding: 18px 18px 14px;
+}
+
+:root.compact .alert h2 {
+  font-size: 13.5px;
+}
+
+:root.compact .alert p {
+  font-size: 12px;
+}
+
+:root.compact .alert-input {
+  height: 28px;
+  margin-top: 12px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+:root.compact .alert-actions {
+  gap: 8px;
+  padding: 0 14px 14px;
+}
+
+:root.compact .alert-btn {
+  height: 28px;
+  border-radius: 7px;
+  font-size: 13px;
+}
+
+:root.compact .toast {
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+:root.compact .toast.has-action {
+  height: 36px;
+  padding: 0 4px 0 12px;
+}
+
+:root.compact .toast-action {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 13px;
+}
+
+:root.compact .sheet {
+  border-radius: 12px;
+}
+
+:root.compact.layout-wide .sheet {
+  transform: translate(-50%, -50%) scale(0.98);
+  transition:
+    transform 140ms ease,
+    opacity 120ms ease;
+}
+
+:root.compact.layout-wide .sheet-layer.in .sheet {
+  transform: translate(-50%, -50%);
+}
+
+:root.compact.layout-wide .sheet-layer.out .sheet {
+  transform: translate(-50%, -50%) scale(0.98);
+  transition-duration: 100ms;
+}
+
+:root.compact .sheet-head {
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 8px 4px;
+}
+
+:root.compact .sheet-head h2 {
+  font-size: 13.5px;
+}
+
+/* ---------------------------------------------- lists, buttons, switches */
+
+:root.compact .section,
+:root.compact .sheet .section {
+  margin: 14px 14px 0;
+}
+
+:root.compact .section-head {
+  margin: 0 6px 5px;
+  font-size: 11px;
+}
+
+:root.compact .list,
+:root.compact .sheet .list {
+  border-radius: 10px;
+}
+
+:root.compact .cell {
+  gap: 10px;
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 13px;
+}
+
+:root.compact .cell + .cell::before,
+:root.compact .cell-wrap + .cell-wrap .cell::before {
+  left: var(--sep-inset, 12px);
+}
+
+:root.compact .cell-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+}
+
+:root.compact .cell-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+:root.compact .cell-sub {
+  font-size: 11.5px;
+}
+
+:root.compact .footnote {
+  margin: 6px 14px 0;
+  font-size: 11.5px;
+}
+
+:root.compact .large-title {
+  font-size: 22px;
+}
+
+:root.compact .btn {
+  gap: 6px;
+  height: 30px;
+  padding: 0 14px;
+  border-radius: 7px;
+  font-size: 13px;
+}
+
+:root.compact .btn-sm {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+
+:root.compact .link-btn {
+  font-size: 13px;
+}
+
+/* A Mac's switch: 32 by 18. */
+:root.compact .switch {
+  width: 32px;
+  height: 18px;
+}
+
+:root.compact .switch::after {
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.2),
+    0 0 0 0.5px rgba(0, 0, 0, 0.04);
+  transition-duration: 140ms;
+}
+
+:root.compact .switch:checked::after {
+  transform: translateX(14px);
+}
+
+:root.compact .segmented {
+  padding: 2px;
+  border-radius: 8px;
+}
+
+:root.compact .segmented button {
+  height: 22px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+:root.compact .quick-picks {
+  gap: 8px;
+  width: min(320px, 100%);
+}
+
+:root.compact .quick-group {
+  border-radius: 10px;
+}
+
+:root.compact .quick-pick {
+  gap: 10px;
+  min-height: 34px;
+  padding: 0 12px 0 8px;
+  font-size: 13px;
+}
+
+:root.compact .quick-pick + .quick-pick::before {
+  left: 40px;
+}
+
+:root.compact .quick-pick:focus-visible {
+  border-radius: 10px;
 }

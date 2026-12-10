@@ -1,5 +1,5 @@
 import { createContext, type ComponentChildren, type HTMLAttributes, type JSX } from 'preact';
-import { signal } from '@preact/signals';
+import { computed, effect, signal } from '@preact/signals';
 import { useContext, useEffect, useLayoutEffect, useRef } from 'preact/hooks';
 import { MAX_PANES, closePane, openBeside, openNew, panes } from '../lib/nav';
 import { load, save } from '../lib/storage';
@@ -13,13 +13,59 @@ import { GlassButton } from './glass';
  * a persistent column.
  */
 
-const wideQuery = typeof matchMedia === 'function' ? matchMedia('(min-width: 900px)') : undefined;
-export const wide = signal(wideQuery?.matches ?? false);
+const media = (q: string): MediaQueryList | undefined =>
+  typeof matchMedia === 'function' ? matchMedia(q) : undefined;
+
+/** A mouse or trackpad is the main pointer: a computer, not a touch screen of any size. */
+const pointerQuery = media('(hover: hover) and (pointer: fine)');
+const inMacApp = typeof document === 'object' && document.documentElement.classList.contains('mac-app');
+
+/**
+ * A computer: the Mac app, or a browser driven by a mouse or trackpad. It gets a desktop
+ * app's sizes (styles/desktop.css); a phone or a tablet keeps the touch sizes at any width.
+ */
+export const desktop = signal(inMacApp || (pointerQuery?.matches ?? false));
+
+export type Density = 'compact' | 'comfortable';
+const isDensity = (v: unknown): v is Density => v === 'compact' || v === 'comfortable';
+
+/** How tight a computer's interface is: compact (a desktop app's sizes) or the phone's roomier ones. */
+export const density = signal<Density>(load('pc.density', 'compact', isDensity));
+
+export function setDensity(d: Density): void {
+  density.value = d;
+  save('pc.density', d);
+}
+
+/** The compact desktop sizes are in use (`html.compact`). */
+export const compact = computed(() => desktop.value && density.value === 'compact');
+
+// Two columns from 900 points wide, and on a computer from 680 already (a laptop's half-screen
+// window), while a phone in landscape or a tablet in portrait keeps the phone's layout.
+const wideQuery = media('(min-width: 900px)');
+const desktopWideQuery = media('(min-width: 680px)');
+const fitsTwo = (): boolean =>
+  (wideQuery?.matches ?? false) || (desktop.peek() && (desktopWideQuery?.matches ?? false));
+export const wide = signal(fitsTwo());
 // Followed from the start, not from the shell's first effect: a window that changed size
 // before that (while pairing, or in the shell's first frame) kept the old layout.
-wideQuery?.addEventListener('change', (e) => {
-  wide.value = e.matches;
+pointerQuery?.addEventListener('change', (e) => {
+  desktop.value = inMacApp || e.matches;
+  wide.value = fitsTwo();
 });
+for (const q of [wideQuery, desktopWideQuery])
+  q?.addEventListener('change', () => {
+    wide.value = fitsTwo();
+  });
+
+// For the styles, also of what is drawn outside the shell (the app's frame, sheets, menus).
+if (typeof document === 'object')
+  effect(() => {
+    const root = document.documentElement.classList;
+    root.toggle('desktop', desktop.value);
+    root.toggle('compact', compact.value);
+    root.toggle('layout-wide', wide.value);
+  });
 export const drawerOpen = signal(false);
 
 export function openDrawer(): void {
@@ -54,10 +100,17 @@ const isNumber = (v: unknown): v is number => typeof v === 'number' && Number.is
 const SB_MIN = 220;
 const SB_MAX = 560;
 const SB_DEFAULT = 320;
+/** A desktop app's narrower column, at compact density. */
+const SB_DEFAULT_COMPACT = 256;
 const clampWidth = (w: number): number => Math.min(SB_MAX, Math.max(SB_MIN, Math.round(w)));
 
-/** The sidebar's width on a wide screen, as the user left it. */
-const sidebarWidth = signal(clampWidth(load('pc.sidebarWidth', SB_DEFAULT, isNumber)));
+/** The sidebar's width on a wide screen as the user left it; none: the usual one for the density. */
+const sidebarSetWidth = signal(
+  load('pc.sidebarWidth', null, (v): v is number | null => v === null || isNumber(v)),
+);
+const sidebarWidth = computed(() =>
+  clampWidth(sidebarSetWidth.value ?? (compact.value ? SB_DEFAULT_COMPACT : SB_DEFAULT)),
+);
 
 /** On a wide screen, the sidebar put away (⌘B), as the user left it. */
 export const sidebarHidden = signal(
@@ -88,7 +141,7 @@ function SidebarResizer({ root }: { root: { current: HTMLDivElement | null } }):
   }, [root, w]);
   const move = (e: PointerEvent): void => {
     const left = root.current?.getBoundingClientRect().left ?? 0;
-    sidebarWidth.value = clampWidth(e.clientX - left);
+    sidebarSetWidth.value = clampWidth(e.clientX - left);
   };
   return (
     <button
@@ -106,18 +159,19 @@ function SidebarResizer({ root }: { root: { current: HTMLDivElement | null } }):
       }}
       onPointerUp={(e) => {
         e.currentTarget.classList.remove('dragging');
-        save('pc.sidebarWidth', sidebarWidth.value);
+        save('pc.sidebarWidth', sidebarSetWidth.value);
       }}
       onDblClick={() => {
-        sidebarWidth.value = SB_DEFAULT;
-        save('pc.sidebarWidth', SB_DEFAULT);
+        // The usual width, which follows the density from then on.
+        sidebarSetWidth.value = null;
+        save('pc.sidebarWidth', null);
       }}
       onKeyDown={(e) => {
         const step = e.key === 'ArrowLeft' ? -16 : e.key === 'ArrowRight' ? 16 : 0;
         if (step === 0) return;
         e.preventDefault();
-        sidebarWidth.value = clampWidth(sidebarWidth.value + step);
-        save('pc.sidebarWidth', sidebarWidth.value);
+        sidebarSetWidth.value = clampWidth(sidebarWidth.value + step);
+        save('pc.sidebarWidth', sidebarSetWidth.value);
       }}
     />
   );
@@ -134,6 +188,11 @@ export function Shell({
   const open = drawerOpen.value && !isWide;
   const rootRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<Drag | null>(null);
+
+  // No column on a phone-sized window: the Mac app's window strip is the chat's colour all across.
+  useLayoutEffect(() => {
+    if (!isWide) document.documentElement.style.setProperty('--sb-w', '0px');
+  }, [isWide]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {

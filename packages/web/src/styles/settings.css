@@ -202,3 +202,76 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.density-seg {
+  width: 200px;
+}
+
+@media (hover: hover) {
+  .stepper button:hover:not(:disabled) {
+    background: var(--fill-2);
+  }
+
+  .cell-action:hover {
+    background-image: linear-gradient(var(--fill-3), var(--fill-3));
+  }
+}
+
+/* ------------------------------------------------------------ compact (styles/desktop.css) */
+
+:root.compact .host-cell {
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+
+:root.compact .host-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+}
+
+:root.compact .host-name {
+  font-size: 15px;
+}
+
+:root.compact .host-cell .cell-sub {
+  font-size: 12px;
+}
+
+:root.compact .theme-seg {
+  width: 156px;
+}
+
+:root.compact .density-seg {
+  width: 184px;
+}
+
+:root.compact .stepper {
+  border-radius: 8px;
+}
+
+:root.compact .stepper button {
+  width: 28px;
+  height: 22px;
+  border-radius: 6px;
+}
+
+:root.compact .stepper-value {
+  font-size: 13px;
+}
+
+:root.compact .cell-action {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+:root.compact .about-name {
+  font-size: 13px;
+}
+
+:root.compact .about-sub,
+:root.compact .about a {
+  font-size: 12px;
+}
