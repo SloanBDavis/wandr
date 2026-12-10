@@ -110,6 +110,7 @@ The demo host also has Antigravity not installed, slash commands, and All-chats 
 | `settings-source`                                                     | source link                                     |
 | `app-updates`, `update-status`, `update-action`                       | the Mac app's updates: status, check/install    |
 | `update-beta`, `update-channel-note`                                  | Beta versions switch (Mac app) and what it does |
+| `settings-open-at-login`                                              | Open at login switch (Mac app)                  |
 
 ## Changes (git)
 

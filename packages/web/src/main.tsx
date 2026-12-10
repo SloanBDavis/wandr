@@ -12,6 +12,7 @@ import { autoCode, mode, readLaunchParams, startDemo, startHost } from './lib/bo
 import { startClock } from './lib/clock';
 import { refractionSupported } from './lib/glass';
 import { openChat, startNav } from './lib/nav';
+import { reportShownChats } from './lib/shell';
 import { creds } from './lib/storage';
 import { startMods } from './lib/mod-runtime';
 import { startTheme } from './lib/theme';
@@ -40,6 +41,7 @@ if (launch.pairCode) {
   mode.value = 'pair';
 }
 startNav();
+reportShownChats();
 
 render(<App />, root);
 

@@ -9,15 +9,21 @@ import { connectionOf } from '../lib/connection';
 import { harnessList, refreshHost } from '../lib/harness';
 import { pushSupport, disablePush, enablePush } from '../lib/push';
 import {
+  appNotifications,
   appUpdate,
   canPairPhone,
   checkForUpdates,
+  hasAppNotifications,
   inMacApp,
   installUpdate,
+  openAtLogin,
   pairPhone,
   pairedDevices,
   revokeDevice,
+  setAppNotifications,
+  setOpenAtLogin,
   setUpdateChannel,
+  type AppNotifications,
   type AppUpdate,
   type PairedDevice,
 } from '../lib/shell';
@@ -83,6 +89,110 @@ function NotificationsRow(): JSX.Element {
         {note}
       </p>
     </>
+  );
+}
+
+/**
+ * The Mac app's notifications: its own (a web view has no Web Push), shown by macOS, and
+ * none for a chat that is on screen.
+ */
+function AppNotificationsRow(): JSX.Element {
+  const [state, setState] = useState<AppNotifications | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    void appNotifications().then(
+      (s) => s && setState(s),
+      () => undefined,
+    );
+  }, []);
+  const note = state?.denied
+    ? 'Notifications are off for wandr in System Settings > Notifications. Allow them there.'
+    : 'Get a notification when an agent finishes or needs your approval, unless its chat is on screen.';
+  const change = async (want: boolean): Promise<void> => {
+    if (state) setState({ ...state, on: want });
+    setBusy(true);
+    try {
+      const s = await setAppNotifications(want);
+      if (s) setState(s);
+      if (want && s?.denied) toast('Allow wandr in System Settings > Notifications', 'warn');
+      else toast(want ? 'Notifications on' : 'Notifications off', 'bell');
+    } catch (err) {
+      setState((s) => s && { ...s, on: !want });
+      toast(err instanceof Error ? err.message : 'Could not change notifications', 'warn');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <div class="list">
+        <label class="cell">
+          <span class="cell-icon">
+            <Icon name="bell" size={18} stroke={2.1} />
+          </span>
+          <span class="cell-main cell-title">Notifications</span>
+          {busy && <Spinner size={16} />}
+          <input
+            type="checkbox"
+            class="switch"
+            checked={state?.on === true}
+            disabled={state === null || busy}
+            data-testid="settings-notifications"
+            onChange={(e) => void change(e.currentTarget.checked)}
+          />
+        </label>
+      </div>
+      <p class="footnote" data-testid="notifications-note">
+        {note}
+      </p>
+    </>
+  );
+}
+
+/** The Mac app: opened when the user logs in, so wandr is back after the Mac restarts. */
+function OpenAtLoginRow(): JSX.Element | null {
+  const [on, setOn] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    void openAtLogin().then(
+      (v) => v !== undefined && setOn(v),
+      () => undefined,
+    );
+  }, []);
+  // An app that does not say (an older one): no switch.
+  if (on === null) return null;
+  const change = async (want: boolean): Promise<void> => {
+    haptic('light');
+    setOn(want);
+    setBusy(true);
+    try {
+      const v = await setOpenAtLogin(want);
+      if (v !== undefined) setOn(v);
+      // macOS can hold it for the user's approval in Login Items.
+      if (v === !want) toast('macOS did not change it. See Login Items in System Settings.', 'warn');
+    } catch (err) {
+      setOn(!want);
+      toast(err instanceof Error ? err.message : 'Could not change it', 'warn');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <label class="cell">
+      <span class="cell-main">
+        <span class="cell-title">Open at login</span>
+        <span class="cell-sub">Also in System Settings › General › Login Items</span>
+      </span>
+      {busy && <Spinner size={16} />}
+      <input
+        type="checkbox"
+        class="switch"
+        checked={on}
+        disabled={busy}
+        data-testid="settings-open-at-login"
+        onChange={(e) => void change(e.currentTarget.checked)}
+      />
+    </label>
   );
 }
 
@@ -503,7 +613,8 @@ export default function ComputerSheet({ close }: { close: () => void }): JSX.Ele
 
         {canPairPhone() && <DevicesSection />}
 
-        {!demo && (
+        {/* What a phone's browser can do over this address: nothing to the Mac app, which has its own. */}
+        {!demo && !inMacApp() && (
           <section class="section" data-testid="connection-works">
             <h2 class="section-head">On this connection</h2>
             <div class="list">
@@ -566,7 +677,7 @@ export default function ComputerSheet({ close }: { close: () => void }): JSX.Ele
 
         <section class="section">
           <h2 class="section-head">Notifications</h2>
-          <NotificationsRow />
+          {hasAppNotifications() ? <AppNotificationsRow /> : <NotificationsRow />}
         </section>
 
         <section class="section">
@@ -638,6 +749,7 @@ export default function ComputerSheet({ close }: { close: () => void }): JSX.Ele
                 {installed ? ' · Home Screen app' : ''}
               </span>
             </div>
+            {inMacApp() && <OpenAtLoginRow />}
             {demo ? (
               <button
                 type="button"

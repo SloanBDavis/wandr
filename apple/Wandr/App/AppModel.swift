@@ -95,6 +95,10 @@ final class AppModel {
       self?.route = .session(id)
       // Over the sidebar too, when that is what shows.
       self?.column = .detail
+      #if os(macOS)
+        // The window is the web app, which keeps its own place: it is told.
+        ShellRoute.open(id)
+      #endif
     }
   }
 
@@ -105,6 +109,10 @@ final class AppModel {
   func connect(_ c: HostCredentials) {
     creds = c
     images = ImageLoader(credentials: c)
+    // On the Mac the window is the web app, with its own connection. This one is kept for
+    // what has to work with no page (the window closed, the page reloading or crashed): the
+    // notifications, and the count of working chats a quit asks about. It subscribes to no
+    // chat there, so it carries the session list alone.
     client.start(c)
   }
 

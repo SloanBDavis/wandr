@@ -3,7 +3,9 @@
  * and its answers. Outside the Mac app (a phone, a browser) there is no `wandr`
  * message handler, and none of this shows.
  */
+import { effect } from '@preact/signals';
 import { isRecord, isString } from './guards';
+import { panes } from './nav';
 
 declare global {
   interface Window {
@@ -112,3 +114,51 @@ export const setUpdateChannel = async (channel: UpdateChannel): Promise<AppUpdat
 /** Downloads the new version, quits and opens it (a release build). */
 export const installUpdate = async (): Promise<AppUpdate | undefined> =>
   asUpdate(await ask({ type: 'installUpdate' }));
+
+/** The Mac app shows its own notifications (WebKit has no Web Push): an app that says so. */
+export const hasAppNotifications = (): boolean => inMacApp() && (window.wandrNative?.notifications ?? 0) >= 1;
+
+/** Whether the Mac app notifies, and whether macOS lets it (off in System Settings). */
+export interface AppNotifications {
+  on: boolean;
+  denied: boolean;
+}
+
+function asNotifications(x: unknown): AppNotifications | undefined {
+  if (!isRecord(x) || typeof x['on'] !== 'boolean') return undefined;
+  return { on: x['on'], denied: x['denied'] === true };
+}
+
+export const appNotifications = async (): Promise<AppNotifications | undefined> =>
+  asNotifications(await ask({ type: 'notifications' }));
+/** Turned on, macOS asks the user the first time: the answer says what they said. */
+export const setAppNotifications = async (on: boolean): Promise<AppNotifications | undefined> =>
+  asNotifications(await ask({ type: 'setNotifications', on }));
+
+/** Whether the Mac app opens when the user logs in; undefined from an app that does not say. */
+export async function openAtLogin(): Promise<boolean | undefined> {
+  const r = await ask({ type: 'openAtLogin' });
+  return typeof r === 'boolean' ? r : undefined;
+}
+
+/** Changes it; the answer is what macOS says afterwards, whether or not it took the change. */
+export async function setOpenAtLogin(on: boolean): Promise<boolean | undefined> {
+  const r = await ask({ type: 'setOpenAtLogin', on });
+  return typeof r === 'boolean' ? r : undefined;
+}
+
+/**
+ * Keeps the Mac app told which chats are on screen (the panes'), so that it does not
+ * notify about them while its window is in front.
+ */
+export function reportShownChats(): void {
+  if (!hasAppNotifications()) return;
+  let last: string | undefined;
+  effect(() => {
+    const ids = panes.value.flatMap((p) => (p.r.name === 'session' ? [p.r.id] : []));
+    const key = ids.join('\n');
+    if (key === last) return;
+    last = key;
+    void ask({ type: 'shownSessions', ids }).catch(() => undefined);
+  });
+}
