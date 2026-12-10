@@ -1,5 +1,5 @@
 import type { JSX, TargetedMouseEvent } from 'preact';
-import { useSignal, useSignalEffect } from '@preact/signals';
+import { effect, signal, useSignal, useSignalEffect } from '@preact/signals';
 import { useEffect, useRef } from 'preact/hooks';
 import { Terminal, type ITheme } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
@@ -10,7 +10,7 @@ import { archiveSession, deleteSession, renameSession } from '../lib/actions';
 import { client } from '../lib/client';
 import { awayLabel } from '../lib/connection';
 import { conn, host, sessionById } from '../lib/state';
-import { settings, updateSettings } from '../lib/storage';
+import { load, save, settings, updateSettings } from '../lib/storage';
 import { resolvedTheme } from '../lib/theme';
 import { keyboardOpen } from '../lib/viewport';
 import { haptic, isIOS, tildify } from '../lib/util';
@@ -102,6 +102,18 @@ function fontBy(d: number): void {
 
 const keep = (e: PointerEvent): void => e.preventDefault(); // keep the keyboard up
 
+/** A mouse or trackpad (or the Mac app): there is a real keyboard, so the key bar starts hidden. */
+const fineQuery = matchMedia('(pointer: fine)');
+const inMacApp = document.documentElement.classList.contains('mac-app');
+const finePointer = signal(inMacApp || fineQuery.matches);
+fineQuery.addEventListener('change', () => (finePointer.value = inMacApp || fineQuery.matches));
+
+/** The key bar shown or hidden by choice (the terminal's menu); null: as suits the device. */
+const keysChoice = signal(
+  load('pc.termKeys', null, (v): v is boolean | null => v === null || typeof v === 'boolean'),
+);
+effect(() => save('pc.termKeys', keysChoice.value));
+
 function Key({
   label,
   data,
@@ -143,8 +155,11 @@ export default function TerminalScreen({
   const termRef = useRef<Terminal | null>(null);
   const ctrl = useSignal<Mod>('off');
   const alt = useSignal<Mod>('off');
-  const exited = useSignal<number | null | undefined>(undefined);
-  const ready = useSignal(false);
+  // Which terminal they are about: the same screen can be handed another one.
+  const exited = useSignal<string | undefined>(undefined);
+  const ready = useSignal<string | undefined>(undefined);
+  /** Fits the terminal to its box on the next frame (set while one is open). */
+  const refitRef = useRef<(() => void) | null>(null);
   const pane = usePaneButtons();
   // Previews are of this computer's servers only: a terminal on a linked one has none.
   const servers = useServers(s && !s.machine ? sessionId : undefined);
@@ -184,10 +199,14 @@ export default function TerminalScreen({
       loadGl().catch(() => undefined);
     }
 
+    // The size the host's PTY has, as far as this screen knows.
     let cols = 0;
     let rows = 0;
+    /** The snapshot being laid out, if any: fitting waits for it. */
+    let restoring = 0;
+    let snapshots = 0;
     const doFit = (): void => {
-      if (!el.offsetWidth || !el.offsetHeight) return;
+      if (restoring || !el.offsetWidth || !el.offsetHeight) return;
       try {
         fit.fit();
       } catch {
@@ -200,22 +219,37 @@ export default function TerminalScreen({
       }
     };
     let frame = 0;
-    const ro = new ResizeObserver(() => {
+    const fitSoon = (): void => {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(doFit);
-    });
+    };
+    refitRef.current = fitSoon;
+    const ro = new ResizeObserver(fitSoon);
     ro.observe(el);
 
     const offTerm = client.onTerm(sessionId, {
-      snapshot: (data) => {
-        term.reset();
-        term.write(data);
-        ready.value = true;
-        doFit();
+      // A snapshot's lines wrap at the size it was made at: lay it out at that
+      // size, then fit it to this screen (which reflows it, and tells the host
+      // when this screen's size differs from its PTY's).
+      snapshot: (data, c, r) => {
+        const mine = ++snapshots;
+        restoring = mine;
+        cols = c;
+        rows = r;
+        // Reset in turn with what is still being written (a reset now would come before it).
+        term.write('\x1bc', () => {
+          if (c > 0 && r > 0) term.resize(c, r);
+        });
+        term.write(data, () => {
+          if (termRef.current !== term || restoring !== mine) return;
+          restoring = 0;
+          ready.value = sessionId;
+          doFit();
+        });
       },
       data: (data) => term.write(data),
       exit: (code) => {
-        exited.value = code;
+        exited.value = sessionId;
         term.write(`\r\n\x1b[2m[process exited${code !== null ? ` with code ${code}` : ''}]\x1b[0m\r\n`);
       },
     });
@@ -241,6 +275,7 @@ export default function TerminalScreen({
       unsub();
       ro.disconnect();
       cancelAnimationFrame(frame);
+      if (refitRef.current === fitSoon) refitRef.current = null;
       termRef.current = null;
       term.dispose();
     };
@@ -252,8 +287,12 @@ export default function TerminalScreen({
     const theme = resolvedTheme.value;
     const t = termRef.current;
     if (!t) return;
-    t.options.fontSize = size;
     t.options.theme = theme === 'light' ? LIGHT : DARK;
+    if (t.options.fontSize !== size) {
+      t.options.fontSize = size;
+      // The box keeps its size, so no resize is observed: fit the new cells to it.
+      refitRef.current?.();
+    }
   });
 
   useEffect(() => {
@@ -262,6 +301,9 @@ export default function TerminalScreen({
 
   if (!s) return null;
   const link = conn.value.status;
+  const showKeys = keysChoice.value ?? !finePointer.value;
+  // A wide screen's panes keep their header to the pane buttons: text size is in the menu.
+  const fontInMenu = wideScreen.value;
 
   const sendKey = (data: string): void => {
     haptic('light');
@@ -293,6 +335,28 @@ export default function TerminalScreen({
         items: [
           { label: 'Rename', icon: 'pencil', onSelect: () => void renameSession(s) },
           { label: 'Clear screen', icon: 'refresh', onSelect: () => termRef.current?.clear() },
+          ...(fontInMenu
+            ? [
+                {
+                  label: 'Larger text',
+                  icon: 'plus' as const,
+                  onSelect: () => fontBy(1),
+                  testid: 'term-font-larger',
+                },
+                {
+                  label: 'Smaller text',
+                  icon: 'minus' as const,
+                  onSelect: () => fontBy(-1),
+                  testid: 'term-font-smaller',
+                },
+              ]
+            : []),
+          {
+            label: 'Key bar',
+            toggle: showKeys,
+            onSelect: () => (keysChoice.value = !showKeys),
+            testid: 'menu-term-keys',
+          },
           // With a server chip showing, the chip is the way in.
           ...(s.machine || servers.length > 0
             ? []
@@ -325,7 +389,11 @@ export default function TerminalScreen({
     ]);
 
   return (
-    <div class="screen term-screen" data-testid="screen-terminal" data-session-id={sessionId}>
+    <div
+      class={`screen term-screen ${showKeys ? '' : 'no-keys'}`}
+      data-testid="screen-terminal"
+      data-session-id={sessionId}
+    >
       <div class="term-wrap">
         <div class="term-box" ref={boxRef} data-testid="terminal" />
       </div>
@@ -339,7 +407,7 @@ export default function TerminalScreen({
               {link !== 'open' && <span class="dot warn pulse" />}
               {link !== 'open'
                 ? `${awayLabel(link)} · `
-                : exited.value !== undefined || s.status === 'exited'
+                : exited.value === sessionId || s.status === 'exited'
                   ? 'Exited · '
                   : ''}
               {tildify(s.cwd, host.value?.home)}
@@ -348,24 +416,26 @@ export default function TerminalScreen({
         }
         right={
           <>
-            <GlassSurface class="glass-group">
-              <button
-                type="button"
-                aria-label="Smaller text"
-                onClick={() => fontBy(-1)}
-                data-testid="term-font-smaller"
-              >
-                <Icon name="minus" size={17} stroke={2.4} />
-              </button>
-              <button
-                type="button"
-                aria-label="Larger text"
-                onClick={() => fontBy(1)}
-                data-testid="term-font-larger"
-              >
-                <Icon name="plus" size={17} stroke={2.4} />
-              </button>
-            </GlassSurface>
+            {!fontInMenu && (
+              <GlassSurface class="glass-group term-font">
+                <button
+                  type="button"
+                  aria-label="Smaller text"
+                  onClick={() => fontBy(-1)}
+                  data-testid="term-font-smaller"
+                >
+                  <Icon name="minus" size={17} stroke={2.4} />
+                </button>
+                <button
+                  type="button"
+                  aria-label="Larger text"
+                  onClick={() => fontBy(1)}
+                  data-testid="term-font-larger"
+                >
+                  <Icon name="plus" size={17} stroke={2.4} />
+                </button>
+              </GlassSurface>
+            )}
             {wideScreen.value && pane.right}
           </>
         }
@@ -506,7 +576,7 @@ export default function TerminalScreen({
           <Icon name={keyboardOpen.value ? 'keyboardDown' : 'keyboard'} size={18} stroke={2} />
         </button>
       </GlassSurface>
-      {!ready.value && <div class="term-loading" />}
+      {ready.value !== sessionId && <div class="term-loading" />}
     </div>
   );
 }

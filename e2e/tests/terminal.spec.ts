@@ -1,6 +1,6 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { expect, test, type Phone } from '../lib/fixtures.ts';
+import { DESKTOP, expect, test, type Phone } from '../lib/fixtures.ts';
 import { openChat, openSidebar, openTerminal, shot, startNewChat } from '../lib/ui.ts';
 
 /** Visible terminal text (xterm's DOM renderer, which the app uses on iOS). */
@@ -11,6 +11,23 @@ function screen(phone: Phone): ReturnType<Phone['page']['locator']> {
 async function run(phone: Phone, command: string): Promise<void> {
   await phone.page.keyboard.type(command);
   await phone.page.keyboard.press('Enter');
+}
+
+/** The terminal's columns, as the shell sees them (its PTY's size), once they satisfy `ok`. */
+async function columns(phone: Phone, ok: (cols: number) => void): Promise<number> {
+  // The app sends a new size on the next frame, so a command typed in the same
+  // instant may still see the old one: ask until the shell reports what is expected.
+  let attempt = 0;
+  let cols = 0;
+  await expect(async () => {
+    attempt += 1;
+    await run(phone, `clear; echo "cols${attempt}=$(tput cols)"`);
+    const re = new RegExp(`cols${attempt}=(\\d+)`);
+    await expect(screen(phone)).toContainText(re, { timeout: 2000 });
+    cols = Number(re.exec(await screen(phone).innerText())?.[1]);
+    ok(cols);
+  }).toPass({ timeout: 10_000 });
+  return cols;
 }
 
 async function term(phone: Phone, folder?: string): Promise<string> {
@@ -139,4 +156,70 @@ test('large output does not freeze the UI', async ({ phone }) => {
   const t0 = Date.now();
   await openSidebar(phone);
   expect(Date.now() - t0).toBeLessThan(5000);
+});
+
+test('a new text size refits the terminal to its screen', async ({ phone }) => {
+  await term(phone);
+  const before = await columns(phone, (n) => expect(n).toBeGreaterThan(0));
+  for (let i = 0; i < 4; i++) await phone.testId('term-font-larger').click(); // oxlint-disable-line no-await-in-loop
+  await phone.testId('terminal').click();
+  // Larger cells in the same screen: fewer columns, and the shell is told.
+  await columns(phone, (n) => expect(n).toBeLessThan(before));
+});
+
+test('a terminal that ended does not mark the next one shown in its place as ended', async ({ phone }) => {
+  const live = await term(phone);
+  await term(phone);
+  await run(phone, 'exit');
+  const sub = phone.testId('term-title').locator('.title-sub');
+  await expect(sub).toContainText('Exited');
+  // Straight to the live one: the same screen shows it.
+  await openChat(phone, live);
+  await expect(sub).not.toContainText('Exited');
+  await phone.testId('terminal').click();
+  await run(phone, 'echo still-$((1+1))');
+  await expect(screen(phone)).toContainText('still-2');
+});
+
+test.describe('on a computer', () => {
+  test.use({ phoneOptions: DESKTOP });
+
+  test('no key bar unless asked for', async ({ phone }) => {
+    await term(phone);
+    await expect(phone.testId('term-keybar')).toBeHidden();
+    const box = await phone.testId('terminal').boundingBox();
+    await phone.testId('term-title').click();
+    await phone.testId('menu-term-keys').click();
+    await expect(phone.testId('term-keybar')).toBeVisible();
+    // The terminal makes room for it.
+    await expect
+      .poll(async () => (await phone.testId('terminal').boundingBox())?.height)
+      .toBeLessThan(box?.height ?? 0);
+    // Kept as chosen, for the next terminal too.
+    await phone.page.reload();
+    await expect(phone.testId('term-keybar')).toBeVisible();
+    await phone.testId('term-title').click();
+    await phone.testId('menu-term-keys').click();
+    await expect(phone.testId('term-keybar')).toBeHidden();
+  });
+
+  test('beside another pane, the title stays clear of the header buttons', async ({ phone, daemon }) => {
+    await term(phone, daemon.folder('a-terminal-in-a-folder-with-a-rather-long-name-for-its-title'));
+    const pane = phone.testId('pane').filter({ has: phone.testId('screen-terminal') });
+    await pane.getByTestId('pane-split').click();
+    await expect(phone.testId('pane')).toHaveCount(2);
+    await expect(pane.getByTestId('pane-close')).toBeVisible();
+    const title = await pane.getByTestId('term-title').boundingBox();
+    const split = await pane.getByTestId('pane-split').boundingBox();
+    expect((title?.x ?? 0) + (title?.width ?? 0)).toBeLessThanOrEqual(split?.x ?? 0);
+    // Text size is in the title's menu, and refits the terminal too.
+    await pane.getByTestId('terminal').click();
+    const before = await columns(phone, (n) => expect(n).toBeGreaterThan(0));
+    await pane.getByTestId('term-title').click();
+    await phone.testId('term-font-larger').click();
+    await pane.getByTestId('term-title').click();
+    await phone.testId('term-font-larger').click();
+    await pane.getByTestId('terminal').click();
+    await columns(phone, (n) => expect(n).toBeLessThan(before));
+  });
 });

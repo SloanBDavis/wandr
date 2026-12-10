@@ -29,6 +29,22 @@
   bottom: calc(var(--kb-h) + 14px);
 }
 
+/* No key bar (a computer's, unless asked for): the terminal takes its room. */
+.term-screen.no-keys .keybar {
+  display: none;
+}
+
+.term-screen.no-keys .term-wrap {
+  bottom: calc(var(--safe-bottom) + 8px);
+}
+
+/* The text size buttons are wider than the one button the title keeps clear of. */
+.term-screen:has(.term-font) .title-capsule {
+  left: 100px;
+  right: 100px;
+  max-width: calc(100% - 200px);
+}
+
 .term-box {
   position: absolute;
   inset: 0;
