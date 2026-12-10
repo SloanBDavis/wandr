@@ -1,6 +1,9 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import type { HostSettings } from '@wandr/protocol';
 import pkg from '../package.json' with { type: 'json' };
+import { JsonWriter, readJson } from './util/files.ts';
+import { isRecord } from './util/guards.ts';
 
 export const DAEMON_VERSION: string = pkg.version;
 export const DEFAULT_PORT = 7777;
@@ -32,6 +35,8 @@ export interface StatePaths {
   index: string;
   vapid: string;
   control: string;
+  /** wandr's settings on this computer (SettingsFile). */
+  settings: string;
 }
 
 export function statePaths(root: string): StatePaths {
@@ -45,10 +50,40 @@ export function statePaths(root: string): StatePaths {
     index: join(root, 'index'),
     vapid: join(root, 'vapid.json'),
     control: join(root, 'control.json'),
+    settings: join(root, 'settings.json'),
   };
 }
 
 export function envFlag(name: string): boolean {
   const v = process.env[name];
   return v === '1' || v === 'true' || v === 'yes';
+}
+
+/** wandr's settings on this computer (`HostInfo.settings`), the same for every phone. */
+export class SettingsFile {
+  private readonly writer: JsonWriter;
+
+  private constructor(
+    path: string,
+    private value: HostSettings,
+  ) {
+    this.writer = new JsonWriter(path, () => ({ v: 1, ...this.value }), 0);
+  }
+
+  static async load(path: string): Promise<SettingsFile> {
+    const raw = await readJson(path);
+    const saved = isRecord(raw) ? raw : {};
+    return new SettingsFile(path, { checkpoints: saved['checkpoints'] !== false });
+  }
+
+  /** As they apply now: WANDR_NO_CHECKPOINTS switches snapshots off whatever was chosen. */
+  get(): HostSettings {
+    return { ...this.value, checkpoints: this.value.checkpoints && !envFlag('WANDR_NO_CHECKPOINTS') };
+  }
+
+  async set(patch: Partial<HostSettings>): Promise<HostSettings> {
+    this.value = { ...this.value, ...patch };
+    await this.writer.flush();
+    return this.get();
+  }
 }

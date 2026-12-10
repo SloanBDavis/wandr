@@ -452,34 +452,59 @@ test('a message the agent takes in the middle of a turn: its own turn says what 
   expect(chat.of('turn')[0]?.['changes']).toBeUndefined();
 });
 
-test('Stop while the snapshot before a turn is taken: the message stays queued, and nothing runs', async ({
-  daemon,
-}) => {
-  const folder = repo(daemon, 'git-slow');
+/** `HOME/<name>` as a repository whose snapshots take about `seconds` (a clean filter that sleeps). */
+function slowRepo(daemon: Daemon, name: string, seconds: number): { folder: string; dir: string } {
+  const folder = repo(daemon, name);
   const dir = join(daemon.userHome, folder);
   const git = (...args: string[]): string => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });
   // A clean filter that takes its time stands in for a repository slow to snapshot.
   writeFileSync(join(dir, '.gitattributes'), '*.slow filter=slow\n');
-  git('config', 'filter.slow.clean', 'sleep 4; cat');
+  git('config', 'filter.slow.clean', `sleep ${seconds}; cat`);
   writeFileSync(join(dir, 'x.slow'), 'one\n');
   git('add', '-A');
   git('commit', '-q', '-m', 'slow');
   // Changed since: every snapshot runs the filter on it.
   writeFileSync(join(dir, 'x.slow'), 'two\n');
+  return { folder, dir };
+}
+
+test('Stop while the snapshot before a turn is taken: the turn ends there, and nothing runs', async ({
+  daemon,
+}) => {
+  const { folder, dir } = slowRepo(daemon, 'git-slow', 4);
   const chat = await openIn(daemon, folder);
 
-  const id = await chat.send('edit file');
+  await chat.send('edit file');
   chat.tell('chat.interrupt');
-  await chat.queued([id]);
-  // The snapshot is given up (it takes longer than its 2 s): the message would go out right after.
+  // In the transcript at once, and stopped before the agent ever had it.
+  expect(await chat.turns(1)).toEqual(['interrupted']);
+  expect(chat.story()).toEqual(['edit file', '(interrupted)']);
+  await chat.status('idle');
+  // The snapshot is given up (it takes longer than its 2 s); nothing goes out after it.
   await expect
     .poll(() => daemon.output.includes(`no checkpoint at the start of a turn in ${chat.id}`))
     .toBe(true);
   // What the daemon sent before it answers this is here once it has.
   await call(chat.ws, { t: 'git.status', sessionId: chat.id });
-  await chat.queued([id]);
-  expect(chat.of('user')).toEqual([]);
+  expect(chat.story()).toEqual(['edit file', '(interrupted)']);
+  expect(chat.info()['queued']).toBeUndefined();
   expect(existsSync(join(dir, 'notes.md'))).toBe(false);
+});
+
+test('a slow snapshot does not hold up the message, and its turn shows no changes', async ({ daemon }) => {
+  const { folder, dir } = slowRepo(daemon, 'git-slower', 4);
+  const chat = await openIn(daemon, folder);
+
+  const sent = Date.now();
+  expect(await chat.turn('edit file')).toBe('completed');
+  // Long before the snapshot would have been given up.
+  expect(Date.now() - sent).toBeLessThan(3000);
+  expect(existsSync(join(dir, 'notes.md'))).toBe(true);
+  await expect
+    .poll(() => daemon.output.includes(`no checkpoint at the start of a turn in ${chat.id}`))
+    .toBe(true);
+  // Without a start there is nothing to compare its end with.
+  expect(chat.of('turn')[0]?.['changes']).toBeUndefined();
 });
 
 /** A folder name of its own for each run (a test repeated on the same daemon starts afresh). */

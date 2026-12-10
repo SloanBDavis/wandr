@@ -9,6 +9,7 @@ import {
 } from '@wandr/protocol';
 import {
   applySessions,
+  applySessionUpdate,
   appendDelta,
   type ChatState,
   chatOf,
@@ -45,7 +46,10 @@ interface PendingRpc {
 
 const RPC_TIMEOUT = 20_000;
 
-type Batched = Extract<ServerMessage, { t: 'sessions' | 'chat.snapshot' | 'chat.item' | 'chat.delta' }>;
+type Batched = Extract<
+  ServerMessage,
+  { t: 'sessions' | 'sessions.update' | 'chat.snapshot' | 'chat.item' | 'chat.delta' }
+>;
 type Decision = Extract<ClientMessage, { t: 'chat.permission' | 'chat.answer' }>;
 
 /**
@@ -322,6 +326,7 @@ class Client {
         return;
       }
       case 'sessions':
+      case 'sessions.update':
       case 'chat.snapshot':
       case 'chat.item':
       case 'chat.delta':
@@ -375,6 +380,9 @@ class Client {
           case 'sessions':
             applySessions(m.sessions);
             sessionsLoaded.value = true;
+            break;
+          case 'sessions.update':
+            applySessionUpdate(m.upsert ?? [], m.remove ?? []);
             break;
           case 'chat.snapshot':
             this.seqs.set(m.sessionId, m.seq);

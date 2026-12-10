@@ -55,6 +55,16 @@ import type {
 } from './types.ts';
 
 const DELTA_COALESCE_MS = 30;
+/**
+ * How long a running tool's new output waits before it goes out: a chatty command
+ * (a build, a progress bar) re-sends its whole item for every chunk it prints.
+ */
+const TOOL_COALESCE_MS = 100;
+/**
+ * How long a message that starts a turn waits for the snapshot of the repository
+ * before it goes to the agent anyway (git/checkpoints.ts says how that stays right).
+ */
+const SNAPSHOT_WAIT_MS = 150;
 /** How many `chat.send` keys a session remembers (see ChatSession.send). */
 const SENT_KEYS_MAX = 64;
 /** Restored sessions start their seq far past anything a client may still hold. */
@@ -69,8 +79,11 @@ export interface ChatDeps {
   images: ImageStore;
   /** wandr's own tools for the chat's agent (MCP servers), if it is given any. */
   tools?: (chatId: string) => McpServer[];
-  /** False: no snapshots of the repository around turns (a hidden chat nobody looks at). */
-  checkpoints?: boolean;
+  /**
+   * Snapshots of the repository around turns: false, none (a hidden chat nobody looks
+   * at); a function, whether turns take them now (a setting).
+   */
+  checkpoints?: boolean | (() => boolean);
   /** Mods' hooks, policies and commands (absent: a hidden chat, which mods do not see). */
   mods?: () => ChatMods | undefined;
 }
@@ -98,9 +111,21 @@ function shortName(adapters: AdapterRegistry, agent: AgentId): string {
   return adapters[agent]?.shortName ?? agentDisplayName(adapters, agent);
 }
 
+/** The end of `text` on one line: what a preview shows of something still being written. */
 function oneLine(text: string, max = 140): string {
   const flat = text.replaceAll(/\s+/g, ' ').trim();
   return flat.length > max ? `…${flat.slice(-max)}` : flat;
+}
+
+/** The start of `text` on one line, cut after a whole word: what a title says. */
+function headLine(text: string, max: number): string {
+  const flat = text.replaceAll(/\s+/g, ' ').trim();
+  if (flat.length <= max) return flat;
+  const cut = flat.slice(0, max - 1);
+  const space = cut.lastIndexOf(' ');
+  // One long word (a path, an address) is cut where the room ends.
+  const head = space >= max / 2 ? cut.slice(0, space) : cut;
+  return `${head.replace(/[\s,.;:–—-]+$/, '')}…`;
 }
 
 function previewOf(item: ChatItem): string | undefined {
@@ -120,6 +145,29 @@ function previewOf(item: ChatItem): string | undefined {
     return oneLine(`Question: ${item.questions[0]?.question ?? ''}`);
   }
   return undefined;
+}
+
+/** `p` done, or `ms` gone by, whichever comes first. */
+async function waitAtMost(p: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  try {
+    await Promise.race([p, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * The session without the models its agent reported (SessionInfo.models): they are the
+ * agent's when it does not run, and a long list on every chat is most of what is saved.
+ */
+function withoutModels(info: SessionInfo): SessionInfo {
+  if (info.models === undefined && info.modelOptions === undefined) return info;
+  const { models: _models, modelOptions: _options, ...rest } = info;
+  return rest;
 }
 
 const failed = (what: string) => (err: unknown) => log.warn(`${what} failed`, err);
@@ -146,6 +194,9 @@ export class ChatSession implements LiveSession {
   private suppressHistory = false;
   private pendingDelta: { itemId: string; text: string } | undefined;
   private deltaTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Running tools whose latest state is in the transcript but not sent yet, by id (see upsert). */
+  private readonly pendingTools = new Map<string, ChatItem>();
+  private toolTimer: ReturnType<typeof setTimeout> | undefined;
   private disposed = false;
   private commands: SlashCommand[] | undefined;
   /** Text items already scanned for local image references (id + text length). */
@@ -154,11 +205,15 @@ export class ChatSession implements LiveSession {
   private fork: ForkStart | undefined;
   /** Where the files sent with each queued message (`info.queued`) were saved, by message id. */
   private readonly queuedFiles = new Map<string, string[]>();
-  /** The queue waits for the user: a turn was stopped or failed, or the daemon restarted. */
-  private held = false;
+  /** The queue waits for the user: a turn was stopped or failed, or the daemon restarted (see held). */
+  private holding = false;
   /** The user stopped the turn that runs: its `interrupted` end is no news (see upsert). */
   private stopping = false;
   private pumping = false;
+  /** The message that starts a turn, on its way to the agent (startTurn): Stop keeps it from going. */
+  private launching: { id: string; stopped: boolean } | undefined;
+  /** How many times the agent was stopped (suspend): a message on its way when it was does not go. */
+  private stops = 0;
   /** Recent `chat.send` keys and the item id each got, oldest first. */
   private readonly sentKeys = new Map<string, string>();
   /** The user was already called for the question or permission that waits now. */
@@ -175,8 +230,11 @@ export class ChatSession implements LiveSession {
   private readonly asked = new Set<string>();
   /** Mods' policies are deciding a permission ask: the user is called once they have answered. */
   private deciding = 0;
-  /** A message went to the agent since its last turn ended: the next turn item is that turn's end. */
-  private turnLive = false;
+  /**
+   * Turns of messages this process sent that have not ended yet: each turn item that
+   * comes ends one. More than one when the agent took a message in the middle of a turn.
+   */
+  private liveTurns = 0;
 
   private constructor(
     private readonly deps: ChatDeps,
@@ -196,6 +254,34 @@ export class ChatSession implements LiveSession {
     this.nativeSessionId = nativeSessionId;
     this.fork = fork;
     this.checkpoints = deps.checkpoints === false ? undefined : new Checkpoints(info.cwd, info.id);
+  }
+
+  /** The queue waits for the user: a turn was stopped or failed, or the daemon restarted. */
+  private get held(): boolean {
+    return this.holding;
+  }
+
+  private set held(on: boolean) {
+    this.holding = on;
+    this.showHeld();
+  }
+
+  /**
+   * `SessionInfo.queueHeld`, there whenever messages wait: the app need not guess from
+   * the status whether they go out by themselves.
+   */
+  private showHeld(): void {
+    const want = this.info.queued === undefined ? undefined : this.holding;
+    if (this.info.queueHeld === want) return;
+    if (want === undefined) delete this.info.queueHeld;
+    else this.info.queueHeld = want;
+    this.deps.host.changed('structure');
+  }
+
+  /** Whether the turn that starts now is snapshotted (see ChatDeps.checkpoints). */
+  private snapshotsOn(): boolean {
+    const on = this.deps.checkpoints;
+    return this.checkpoints !== undefined && (typeof on === 'function' ? on() : true);
   }
 
   static create(
@@ -249,7 +335,8 @@ export class ChatSession implements LiveSession {
   static restore(rec: PersistedSession, deps: ChatDeps): ChatSession {
     const status: SessionStatus =
       rec.info.status === 'running' || rec.info.status === 'waiting' ? 'idle' : rec.info.status;
-    const info: SessionInfo = { ...rec.info, status };
+    // Its agent does not run: it offers the agent's models until it does (saved before they were left out).
+    const info: SessionInfo = { ...withoutModels(rec.info), status };
     if (info.agent !== undefined) {
       // An agent renamed since (Cursor's CLI is Grok Build): the chat is the renamed one's.
       info.agent = currentAgentId(deps.adapters, info.agent);
@@ -393,6 +480,8 @@ export class ChatSession implements LiveSession {
       },
       status: (status) => {
         if (!live()) return;
+        // The message that starts a turn is on its way: the agent is idle only until it has it.
+        if (status === 'idle' && this.launching !== undefined) return;
         // An agent that fails with no turn running (it exited between turns, or as it started,
         // before any message) failed nothing that was sent: what the user sends, or sent a moment
         // ago and is still on its way out, goes out and starts it again. A turn it fails holds the
@@ -431,7 +520,7 @@ export class ChatSession implements LiveSession {
           if (Object.keys(meta).length === 1) return; // commands are not part of SessionInfo
         }
         if (meta.title !== undefined && meta.title.trim() !== '' && !this.titleLocked) {
-          this.info.title = oneLine(meta.title, 100);
+          this.info.title = headLine(meta.title, 100);
           this.autoTitle = false;
         }
         this.deps.host.changed('structure');
@@ -515,7 +604,24 @@ export class ChatSession implements LiveSession {
       const by = this.decided.get(item.id);
       if (by !== undefined) item.decidedBy = by;
     }
-    const ended = item.kind === 'turn' && at === undefined && this.turnLive ? item : undefined;
+    // A tool that keeps running with more output: its state is kept now, and sent with
+    // whatever else it prints in a moment. Anything else about it goes out at once.
+    if (
+      item.kind === 'tool' &&
+      prev?.kind === 'tool' &&
+      item.status === 'running' &&
+      prev.status === 'running'
+    ) {
+      this.place(item);
+      this.file.touch(item);
+      this.pendingTools.set(item.id, item);
+      this.toolTimer ??= setTimeout(() => this.flushTools(), TOOL_COALESCE_MS);
+      return;
+    }
+    this.pendingTools.delete(item.id);
+    // A turn ends after the last state of its tools.
+    if (item.kind === 'turn') this.flushTools();
+    const ended = item.kind === 'turn' && at === undefined && this.liveTurns > 0 ? item : undefined;
     this.place(item);
     this.seq += 1;
     this.emit({ t: 'chat.item', sessionId: this.info.id, seq: this.seq, item });
@@ -592,6 +698,7 @@ export class ChatSession implements LiveSession {
 
   /** A turn's changes, once its end snapshot is taken: the turn item again, with them. */
   private async recordChanges(turnId: string): Promise<void> {
+    if (!this.snapshotsOn()) return;
     const changes = await this.checkpoints?.end();
     if (changes === undefined || this.disposed) return;
     const at = this.index.get(turnId);
@@ -692,6 +799,29 @@ export class ChatSession implements LiveSession {
     if (item.kind === 'text') this.activity(previewOf(item));
   }
 
+  /** Send the running tools' states that wait (see upsert). */
+  private flushTools(): void {
+    if (this.toolTimer !== undefined) {
+      clearTimeout(this.toolTimer);
+      this.toolTimer = undefined;
+    }
+    if (this.pendingTools.size === 0) return;
+    for (const item of this.pendingTools.values()) {
+      this.seq += 1;
+      this.emit({ t: 'chat.item', sessionId: this.info.id, seq: this.seq, item });
+    }
+    this.pendingTools.clear();
+    // The preview stays: it said the tool when it started, and may say something newer now
+    // (an approval it waits for).
+    this.activity(undefined);
+  }
+
+  /** Send what waits to be sent: text being written, running tools' output. */
+  private flushPending(): void {
+    this.flushDelta();
+    this.flushTools();
+  }
+
   private activity(preview: string | undefined): void {
     this.info.updatedAt = Date.now();
     if (preview !== undefined) this.info.preview = preview;
@@ -707,7 +837,7 @@ export class ChatSession implements LiveSession {
   private setStatus(status: SessionStatus, hold = status === 'error'): void {
     if (hold) this.held = true;
     if (this.info.status === status) return;
-    this.flushDelta();
+    this.flushPending();
     this.info.status = status;
     this.alerted = false;
     this.deps.host.changed('structure');
@@ -781,7 +911,7 @@ export class ChatSession implements LiveSession {
 
   /** A turn this process sent the message of ended: the mods' turnEnd hooks hear of it. */
   private turnEnded(turn: Extract<ChatItem, { kind: 'turn' }>): void {
-    this.turnLive = false;
+    this.liveTurns -= 1;
     let reply: string | undefined;
     for (let i = this.items.length - 1; i >= 0; i--) {
       const it = this.items[i];
@@ -825,7 +955,7 @@ export class ChatSession implements LiveSession {
 
   async subscribe(sub: Subscriber, afterSeq?: number): Promise<void> {
     await this.ensureLoaded();
-    this.flushDelta();
+    this.flushPending();
     const missed = afterSeq === undefined ? undefined : this.log.since(afterSeq, this.seq);
     if (missed === undefined) {
       const snapshot: ServerMessage = {
@@ -919,7 +1049,7 @@ export class ChatSession implements LiveSession {
   }
 
   /** What the agent gets with a message: its images and files, read back from where they were stored. */
-  private async attachmentsOf(m: QueuedMessage): Promise<AgentAttachment[]> {
+  private async attachmentsOf(m: QueuedMessage, paths: readonly string[]): Promise<AgentAttachment[]> {
     const { images } = this.deps;
     const id = this.info.id;
     const out: AgentAttachment[] = [];
@@ -938,7 +1068,6 @@ export class ChatSession implements LiveSession {
         ref,
       });
     }
-    const paths = this.queuedFiles.get(m.id) ?? [];
     for (const [i, file] of (m.files ?? []).entries()) {
       const path = paths[i];
       if (path === undefined) continue;
@@ -952,6 +1081,7 @@ export class ChatSession implements LiveSession {
   private setQueued(queued: QueuedMessage[]): void {
     if (queued.length > 0) this.info.queued = queued;
     else delete this.info.queued;
+    this.showHeld();
     this.deps.host.changed('structure');
   }
 
@@ -1019,12 +1149,12 @@ export class ChatSession implements LiveSession {
     // Sending to an archived chat brings it back to the sidebar.
     if (this.info.archived === true) delete this.info.archived;
     if (this.autoTitle && text.trim() !== '') {
-      this.info.title = oneLine(text, 60).replace(/^…/, '');
+      this.info.title = headLine(text, 60);
       this.autoTitle = false;
     }
-    this.setQueued([...(this.info.queued ?? []), message]);
     // A new message also lets go of what a stopped or failed turn left waiting, in order.
     if (release) this.held = false;
+    this.setQueued([...(this.info.queued ?? []), message]);
     void this.pump();
     return message.id;
   }
@@ -1054,47 +1184,88 @@ export class ChatSession implements LiveSession {
     if (this.pumping || !this.canDeliver()) return;
     this.pumping = true;
     try {
+      // Loaded already when the message was queued (enqueue): this waits for no timer, so a
+      // message that can go out at once leaves the queue before the session list is sent, and
+      // no app ever shows it waiting.
       await this.ensureLoaded();
       while (this.canDeliver()) {
         const next = this.head();
         if (next === undefined) break;
-        // oxlint-disable-next-line no-await-in-loop -- one message after another
-        const attachments = await this.attachmentsOf(next);
-        // The agent went on meanwhile, or the message was taken back: look again.
-        if (!this.canDeliver() || this.head() !== next) continue;
-        if (!this.busy() && this.checkpoints !== undefined) {
-          // It starts a turn: the repository as it is before the agent touches it. Taken while
-          // the message is still queued, so Stop, taking it back, archiving and deleting still apply.
-          // oxlint-disable-next-line no-await-in-loop -- see above
-          await this.checkpoints.start(next.id);
-          if (!this.canDeliver() || this.head() !== next || this.busy()) {
-            void this.checkpoints.cancel(next.id);
-            continue;
-          }
+        if (!this.busy()) {
+          // oxlint-disable-next-line no-await-in-loop -- one message after another
+          await this.startTurn(next);
+          continue;
         }
-        // Taken in the middle of a turn: its own turn comes after that one.
-        const follows = this.busy();
-        if (follows) void this.checkpoints?.follow(next.id);
-        this.setQueued((this.info.queued ?? []).slice(1));
-        this.queuedFiles.delete(next.id);
-        const body = this.expanded.get(next.id) ?? next.text;
-        this.expanded.delete(next.id);
-        // Its place in the transcript is where its turn starts.
-        this.upsert({
-          id: next.id,
-          ts: Date.now(),
-          kind: 'user',
-          text: next.text,
-          ...(next.from === undefined ? {} : { from: next.from }),
-          ...(next.images === undefined ? {} : { images: next.images }),
-          // Transcripts carry no inline bytes: only what the other files were.
-          ...(next.files === undefined ? {} : { attachments: next.files }),
-        });
+        // Taken into the turn that runs, which the agent said it can do now: it leaves the
+        // queue once its files are read, and goes out without another wait.
         // oxlint-disable-next-line no-await-in-loop -- see above
-        await this.deliver(next.id, body, attachments, follows);
+        const attachments = await this.attachmentsOf(next, this.queuedFiles.get(next.id) ?? []);
+        // The agent went on meanwhile, or the message was taken back: look again.
+        if (!this.canDeliver() || this.head() !== next || !this.busy()) continue;
+        // Its own turn comes after the one that runs.
+        if (this.snapshotsOn()) void this.checkpoints?.follow(next.id);
+        const body = this.take(next);
+        // oxlint-disable-next-line no-await-in-loop -- see above
+        await this.deliver(next.id, body, attachments, true, this.agent);
       }
     } finally {
       this.pumping = false;
+    }
+  }
+
+  /** The message leaves the queue for the transcript, where its turn starts. What the agent gets. */
+  private take(m: QueuedMessage): string {
+    this.setQueued((this.info.queued ?? []).filter((q) => q !== m));
+    this.queuedFiles.delete(m.id);
+    const body = this.expanded.get(m.id) ?? m.text;
+    this.expanded.delete(m.id);
+    this.upsert({
+      id: m.id,
+      ts: Date.now(),
+      kind: 'user',
+      text: m.text,
+      ...(m.from === undefined ? {} : { from: m.from }),
+      ...(m.images === undefined ? {} : { images: m.images }),
+      // Transcripts carry no inline bytes: only what the other files were.
+      ...(m.files === undefined ? {} : { attachments: m.files }),
+    });
+    return body;
+  }
+
+  /**
+   * A message that starts a turn. It is in the transcript, and the chat running, at
+   * once; it goes to the agent once the agent runs, its files are read, and the
+   * repository's snapshot is taken, or a moment has passed (git/checkpoints.ts).
+   */
+  private async startTurn(m: QueuedMessage): Promise<void> {
+    const files = this.queuedFiles.get(m.id) ?? [];
+    const body = this.take(m);
+    this.setStatus('running');
+    const launch = { id: m.id, stopped: false };
+    this.launching = launch;
+    const stops = this.stops;
+    try {
+      const snap = this.snapshotsOn() ? this.checkpoints?.start(m.id) : undefined;
+      const [attachments, agent] = await Promise.all([
+        this.attachmentsOf(m, files),
+        this.agent ?? this.ensureAgent(),
+      ]);
+      if (snap !== undefined) await waitAtMost(snap, SNAPSHOT_WAIT_MS);
+      if (this.disposed) return;
+      // Stopped (or archived) before it went out: the turn ends here, and the agent never sees it.
+      if (launch.stopped || stops !== this.stops || agent === undefined) {
+        void this.checkpoints?.cancel(m.id);
+        if (agent !== undefined)
+          this.upsert({ id: `t_${randomId()}`, ts: Date.now(), kind: 'turn', outcome: 'interrupted' });
+        if (this.info.status === 'running') this.setStatus('idle');
+        return;
+      }
+      this.checkpoints?.sending(m.id);
+      // From here on what the agent says of its status is news, and Stop is for the agent.
+      this.launching = undefined;
+      await this.deliver(m.id, body, attachments, false, agent);
+    } finally {
+      if (this.launching === launch) this.launching = undefined;
     }
   }
 
@@ -1103,9 +1274,8 @@ export class ChatSession implements LiveSession {
     text: string,
     attachments: AgentAttachment[],
     follows: boolean,
+    agent: AgentSession | undefined,
   ): Promise<void> {
-    // No await when the agent runs: it said it can take the message now, not later.
-    const agent = this.agent ?? (await this.ensureAgent());
     if (agent === undefined) return;
     // A pending permission / question keeps the session `waiting`: the adapter only
     // reports status changes, so it would not correct an overwrite here.
@@ -1116,11 +1286,13 @@ export class ChatSession implements LiveSession {
       this.fork = undefined;
       this.deps.host.changed('structure');
     }
-    this.turnLive = true;
+    this.liveTurns += 1;
     this.deps.mods?.()?.turnStart({ ...this.ref(), text });
     try {
       await agent.send(body, attachments.length > 0 ? attachments : undefined);
     } catch (err) {
+      // No turn of it will end.
+      this.liveTurns = Math.max(0, this.liveTurns - 1);
       if (follows) void this.checkpoints?.unfollow(id);
       this.notice('error', `Failed to send: ${err instanceof Error ? err.message : String(err)}`);
       this.setStatus('error');
@@ -1147,6 +1319,11 @@ export class ChatSession implements LiveSession {
   interrupt(): void {
     // Stop means stop: what waits in the queue stays there until the user sends it.
     this.held = true;
+    // A message on its way to the agent does not go (startTurn ends its turn).
+    if (this.launching !== undefined) {
+      this.launching.stopped = true;
+      return;
+    }
     this.stopping = this.info.status === 'running' || this.info.status === 'waiting';
     this.agent?.interrupt().catch((err: unknown) => log.warn(`interrupt failed in ${this.info.id}`, err));
   }
@@ -1248,7 +1425,7 @@ export class ChatSession implements LiveSession {
 
   /** Stop the agent process but keep the session usable (it restarts lazily on the next message). */
   private async suspend(): Promise<void> {
-    this.flushDelta();
+    this.flushPending();
     const agent = this.agent ?? (await this.starting);
     this.agent = undefined;
     if (agent !== undefined) {
@@ -1258,17 +1435,27 @@ export class ChatSession implements LiveSession {
     }
     // Late events of the stopped process are ignored from here on.
     this.generation += 1;
+    this.stops += 1;
     this.commands = undefined;
-    this.turnLive = false;
+    this.forgetModels();
+    this.liveTurns = 0;
     // What is queued stays, and waits for the user.
     this.held = true;
     if (!this.disposed) this.setStatus('idle');
     await this.file.flush();
   }
 
+  /** What the agent reported of its models is its own: without it, clients offer the agent's. */
+  private forgetModels(): void {
+    if (this.info.models === undefined && this.info.modelOptions === undefined) return;
+    delete this.info.models;
+    delete this.info.modelOptions;
+    this.deps.host.changed('structure');
+  }
+
   toRecord(): PersistedSession {
     return {
-      info: this.info,
+      info: withoutModels(this.info),
       seq: this.seq,
       titleLocked: this.titleLocked,
       ...(this.nativeSessionId === undefined ? {} : { nativeSessionId: this.nativeSessionId }),
@@ -1292,7 +1479,7 @@ export class ChatSession implements LiveSession {
   }
 
   async persist(): Promise<void> {
-    this.flushDelta();
+    this.flushPending();
     await this.file.flush();
   }
 
@@ -1300,7 +1487,7 @@ export class ChatSession implements LiveSession {
     this.disposed = true;
     this.generation += 1;
     this.fanout.clear();
-    this.flushDelta();
+    this.flushPending();
     const agent = this.agent ?? (await this.starting);
     this.agent = undefined;
     if (agent !== undefined) {
@@ -1320,9 +1507,9 @@ export class ChatSession implements LiveSession {
     await this.ensureAgent();
   }
 
-  async removeFiles(): Promise<void> {
+  async removeFiles(opts: { snapshots?: boolean } = {}): Promise<void> {
     await Promise.all([
-      this.checkpoints?.drop(),
+      opts.snapshots === false ? undefined : this.checkpoints?.drop(),
       this.file.remove(),
       this.deps.images.removeSession(this.info.id),
       rm(this.uploadsDir(), { recursive: true, force: true }),

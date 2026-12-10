@@ -96,23 +96,24 @@ The demo host also has Antigravity not installed, slash commands, and All-chats 
 
 ## This computer
 
-| id                                                                    | element                                         |
-| --------------------------------------------------------------------- | ----------------------------------------------- |
-| `computer-sheet`, `screen-settings`, `computer-close`                 | the sheet, its content, close                   |
-| `connection-mode` [`data-mode`]                                       | how the phone reaches the host, in plain words  |
-| `works-chat`, `works-notifications`, `works-offline`, `works-scanner` | what works on this connection [`data-ok`]       |
-| `connection-fix`                                                      | the step to get https                           |
-| `settings-agent` [`data-agent`], `setup-hint`                         | a harness and why it is not set up              |
-| `settings-notifications`, `notifications-note`                        | notifications switch and why                    |
-| `theme-system`, `theme-dark`, `theme-light`                           | theme segments                                  |
-| `density-compact`, `density-comfortable`                              | density segments (on a computer only)           |
-| `settings-font-smaller`, `settings-font-size`, `settings-font-larger` | terminal text size                              |
-| `settings-unpair`, `unpair-dialog`, `unpair-dialog-confirm`           | unpair                                          |
-| `settings-exit-demo`                                                  | exit demo (demo mode only)                      |
-| `settings-source`                                                     | source link                                     |
-| `app-updates`, `update-status`, `update-action`                       | the Mac app's updates: status, check/install    |
-| `update-beta`, `update-channel-note`                                  | Beta versions switch (Mac app) and what it does |
-| `settings-open-at-login`                                              | Open at login switch (Mac app)                  |
+| id                                                                    | element                                           |
+| --------------------------------------------------------------------- | ------------------------------------------------- |
+| `computer-sheet`, `screen-settings`, `computer-close`                 | the sheet, its content, close                     |
+| `connection-mode` [`data-mode`]                                       | how the phone reaches the host, in plain words    |
+| `works-chat`, `works-notifications`, `works-offline`, `works-scanner` | what works on this connection [`data-ok`]         |
+| `connection-fix`                                                      | the step to get https                             |
+| `settings-agent` [`data-agent`], `setup-hint`                         | a harness and why it is not set up                |
+| `settings-notifications`, `notifications-note`                        | notifications switch and why                      |
+| `settings-checkpoints`, `checkpoints-toggle`, `checkpoints-error`     | snapshots of each turn's changes: switch, why not |
+| `theme-system`, `theme-dark`, `theme-light`                           | theme segments                                    |
+| `density-compact`, `density-comfortable`                              | density segments (on a computer only)             |
+| `settings-font-smaller`, `settings-font-size`, `settings-font-larger` | terminal text size                                |
+| `settings-unpair`, `unpair-dialog`, `unpair-dialog-confirm`           | unpair                                            |
+| `settings-exit-demo`                                                  | exit demo (demo mode only)                        |
+| `settings-source`                                                     | source link                                       |
+| `app-updates`, `update-status`, `update-action`                       | the Mac app's updates: status, check/install      |
+| `update-beta`, `update-channel-note`                                  | Beta versions switch (Mac app) and what it does   |
+| `settings-open-at-login`                                              | Open at login switch (Mac app)                    |
 
 ## Changes (git)
 

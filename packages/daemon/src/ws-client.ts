@@ -39,6 +39,8 @@ import { UserError } from './util/errors.ts';
 import { parseClientFrame, parsePushSubscription } from './validate.ts';
 
 export const SESSIONS_TOPIC = 'sessions';
+/** Like SESSIONS_TOPIC, with `sessions.update` instead of whole lists (`hello.sessionUpdates`). */
+export const SESSION_UPDATES_TOPIC = 'session-updates';
 const HELLO_TIMEOUT_MS = 5000;
 const PREAUTH_MAX_FRAME = 4096;
 /** Above this many buffered bytes, session events are skipped and resynced on drain. */
@@ -117,6 +119,8 @@ export class Connection implements Subscriber {
   private readying: Promise<void> | undefined;
   private helloTimer: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
+  /** It takes `sessions.update` after the first list (`hello.sessionUpdates`). */
+  private sessionUpdates = false;
   /** This client's connections to linked computers, for their sessions (machines/hub.ts). */
   private readonly tunnels: Tunnels;
 
@@ -242,6 +246,7 @@ export class Connection implements Subscriber {
       return;
     }
     if (msg.t === 'hello') {
+      this.sessionUpdates = msg.sessionUpdates === true;
       this.hello(msg.v, msg.token);
       return;
     }
@@ -277,7 +282,12 @@ export class Connection implements Subscriber {
     this.ctx.registry.add(this);
     this.readying = this.ctx.host
       .full()
-      .then((host) => this.sendReady({ ...host, machines: this.ctx.hub.machines() }, device));
+      .then((host) =>
+        this.sendReady(
+          { ...host, machines: this.ctx.hub.machines(), settings: this.ctx.manager.settings() },
+          device,
+        ),
+      );
   }
 
   private sendReady(host: HostInfo, device: DeviceRecord): void {
@@ -296,7 +306,7 @@ export class Connection implements Subscriber {
       });
       this.send({ t: 'sessions', sessions: this.ctx.sessions() });
     });
-    this.ws.subscribe(SESSIONS_TOPIC);
+    this.ws.subscribe(this.sessionUpdates ? SESSION_UPDATES_TOPIC : SESSIONS_TOPIC);
   }
 
   private dispatch(msg: RoutedMessage): void {
@@ -574,7 +584,11 @@ export class Connection implements Subscriber {
         this.rpc(msg.id, async () => ({
           ...(await this.ctx.host.refreshed()),
           machines: this.ctx.hub.machines(),
+          settings: this.ctx.manager.settings(),
         }));
+        return;
+      case 'settings.set':
+        this.rpc(msg.id, () => this.ctx.manager.setSettings(msg.settings));
         return;
       case 'mods.list':
         this.rpc(msg.id, () => this.modsList());
@@ -694,6 +708,10 @@ export class Connection implements Subscriber {
         return;
       case 'term.resize':
         this.terminal(msg.sessionId)?.resize(msg.cols, msg.rows);
+        return;
+      case 'term.clear':
+        // Placeholder until the terminal can forget its scrollback (TerminalSession.clear).
+        this.terminal(msg.sessionId);
         return;
       case 'push.subscribe':
         this.rpc(msg.id, () => {

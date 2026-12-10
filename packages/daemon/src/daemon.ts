@@ -35,7 +35,13 @@ import { ACP_PRESETS, RESERVED_AGENT_IDS } from './agents/acp/config.ts';
 import { CURSOR_APP, CursorBridge } from './agents/cursor-app/index.ts';
 import { ModHost } from './mods/host.ts';
 import { refreshCursor } from './cursor/hooks.ts';
-import { ConnectionRegistry, SESSIONS_TOPIC, type ClientContext, type WsData } from './ws-client.ts';
+import {
+  ConnectionRegistry,
+  SESSION_UPDATES_TOPIC,
+  SESSIONS_TOPIC,
+  type ClientContext,
+  type WsData,
+} from './ws-client.ts';
 
 export interface DaemonOptions {
   adapters: AdapterRegistry;
@@ -147,10 +153,32 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     hubRef.current === undefined
       ? local
       : [...local, ...hubRef.current.sessions()].toSorted((a, b) => b.updatedAt - a.updatedAt);
+  // Each session as last published: clients that take `sessions.update` get only what differs.
+  const published = new Map<string, string>();
   const publishSessions = (local: SessionInfo[]): void => {
-    serverRef.current?.publish(
-      SESSIONS_TOPIC,
-      JSON.stringify({ t: 'sessions', sessions: allSessions(local) }),
+    const server = serverRef.current;
+    if (server === undefined) return;
+    const list = allSessions(local);
+    // Older clients (and linked computers) get the whole list every time.
+    if (server.subscriberCount(SESSIONS_TOPIC) > 0)
+      server.publish(SESSIONS_TOPIC, JSON.stringify({ t: 'sessions', sessions: list }));
+    const upsert: string[] = [];
+    const seen = new Set<string>();
+    for (const s of list) {
+      seen.add(s.id);
+      const json = JSON.stringify(s);
+      if (published.get(s.id) === json) continue;
+      published.set(s.id, json);
+      upsert.push(json);
+    }
+    const remove = [...published.keys()].filter((id) => !seen.has(id));
+    for (const id of remove) published.delete(id);
+    if (upsert.length === 0 && remove.length === 0) return;
+    server.publish(
+      SESSION_UPDATES_TOPIC,
+      `{"t":"sessions.update"${upsert.length > 0 ? `,"upsert":[${upsert.join(',')}]` : ''}${
+        remove.length > 0 ? `,"remove":${JSON.stringify(remove)}` : ''
+      }}`,
     );
   };
   const manager = await SessionManager.load(paths, adapters, {
@@ -196,7 +224,9 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       // Looking for the agents again starts first (a harness came or went): clients that
       // ask for them on hearing of it (`host.info`) get the new list.
       const detecting = hostRef.current?.redetect();
-      serverRef.current?.publish(SESSIONS_TOPIC, JSON.stringify({ t: 'mods', mods: mods.list() }));
+      const frame = JSON.stringify({ t: 'mods', mods: mods.list() });
+      serverRef.current?.publish(SESSIONS_TOPIC, frame);
+      serverRef.current?.publish(SESSION_UPDATES_TOPIC, frame);
       await detecting;
     },
     stopAgents: (agents) => manager.stopAgents(agents),

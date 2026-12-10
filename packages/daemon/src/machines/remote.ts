@@ -188,6 +188,8 @@ export class RemoteMachine {
       case 'pong':
       // Its mods are its own: they change nothing on this computer.
       case 'mods':
+      // Not asked for (`hello` without sessionUpdates): its whole list comes each time.
+      case 'sessions.update':
         return;
       case 'chat.snapshot':
       case 'chat.item':
