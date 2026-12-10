@@ -27,7 +27,7 @@ async function shots(phone: Phone, name: string): Promise<void> {
 const chips = (phone: Phone): Locator => phone.testId('running-chip');
 const card = (phone: Phone): Locator => phone.testId('transcript').getByTestId('chat-item-task');
 
-test('Antigravity: a message sent while a sub-agent and a command run goes out after its step, and both keep running', async ({
+test('Antigravity: a message sent while a sub-agent and a command run goes out after its steps, and the sub-agent keeps running', async ({
   phone,
 }) => {
   await newChat(phone, 'antigravity');
@@ -38,21 +38,20 @@ test('Antigravity: a message sent while a sub-agent and a command run goes out a
   await send(phone, 'are you there');
   await expect(phone.testId('queue-label')).toHaveText('After this step');
   await shots(phone, 'stop-tasks-after-step');
-  // The step done, it goes out and is answered; the helpers were not touched.
-  await expect(lastText(phone)).toContainText('You said: are you there', { timeout: 8000 });
+  // The step done, it still waits for the command it left running (agy's step is running
+  // until it ends: a prompt then fails the turn), then goes out and is answered. The
+  // sub-agent was not touched.
+  await expect(lastText(phone)).toContainText('You said: are you there', { timeout: 15_000 });
   await expect(phone.testId('queue')).toHaveCount(0);
-  await expect(chips(phone)).toHaveCount(2);
+  // The command is over by then; the sub-agent still works.
+  await expect(chips(phone)).toHaveCount(1);
   // The turn it was in ended for the message (its steps fold away); the sub-agent's did not.
   await waitTurn(phone, 1);
   await expect(card(phone)).toHaveAttribute('data-status', 'running');
   await expect(phone.testId('transcript')).not.toContainText('agent executor error');
-  // They end on their own, done.
+  // It ends on its own, done.
   await expect(phone.testId('running-strip')).toHaveCount(0, { timeout: 20_000 });
   await expect(card(phone)).toHaveAttribute('data-status', 'done');
-  const command = phone.page.locator('[data-testid="chat-item-tool"][data-tool="Bash"]', {
-    hasText: 'npm run watch',
-  });
-  await expect(command).toHaveAttribute('data-status', 'done');
 });
 
 test('Antigravity: Stop says it stops the sub-agent and the command too, and Keep running keeps them', async ({
@@ -134,6 +133,7 @@ test('an ACP agent: a command in a terminal wandr runs stops alone, and the agen
   await newChat(phone, 'gemini');
   await send(phone, 'start a terminal in the background');
   await expect(lastText(phone)).toContainText('Started the server in a terminal.');
+  // The agent marks it as work in the background (wandr's `_meta.wandr.background`).
   await expect(chips(phone)).toHaveCount(1);
   // Gemini CLI says nothing about what its Stop does to such work: no warning.
   await chips(phone).click();

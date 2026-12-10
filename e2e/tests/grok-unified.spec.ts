@@ -103,6 +103,39 @@ test("a sub-agent's calls, also one it only asked about, never stay open in the 
   chat.close();
 });
 
+test('a sub-agent whose end says nothing reports its last message, also when the conversation is opened again', async ({
+  daemon,
+}) => {
+  const chat = await Chat.open(daemon, 'grok', undefined, { permissionMode: 'bypassPermissions' });
+  await chat.send('spawn a quiet subagent');
+  expect(await chat.turns(2)).toEqual(['completed', 'completed']);
+  const task = await chat.item({ kind: 'tool', name: 'Task', status: 'done' });
+  expect(task['output']).toBe('Found main.js and math.js.');
+  const all = list(await call(chat.ws, { t: 'history.list', query: {} }));
+  const conversation = str(
+    all.find((e) => e['sessionId'] === chat.id),
+    'resumeId',
+  );
+  chat.close();
+
+  // Opened again: its session's updates are replayed in its card, with its report.
+  const again = await Chat.open(daemon, 'grok', undefined, {
+    resumeId: conversation,
+    permissionMode: 'bypassPermissions',
+  });
+  await expect.poll(() => again.of('turn').length).toBe(2);
+  const cards = again.of('tool').filter((t) => t['name'] === 'Task');
+  expect(cards).toHaveLength(1);
+  const card = record(cards[0]);
+  expect(card).toMatchObject({ status: 'done', output: 'Found main.js and math.js.' });
+  const inside = again.items().filter((i) => i['parentId'] === card['id']);
+  expect(inside.map((i) => [i['kind'], i['kind'] === 'tool' ? i['title'] : i['text']])).toEqual([
+    ['tool', 'ls src'],
+    ['text', 'Found main.js and math.js.'],
+  ]);
+  again.close();
+});
+
 test('bypass permissions and auto: Grok is told as the session opens, and asks nothing', async ({
   daemon,
 }) => {

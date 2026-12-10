@@ -14,7 +14,7 @@ export interface SpawnedAgent {
   stderrTail(): string;
   /** Write one JSON message as a line. Returns false if stdin is gone (and reports it through onInputLost). */
   writeJson(msg: unknown): boolean;
-  /** Close stdin, then SIGTERM the process group, then SIGKILL. Resolves when exited. */
+  /** Close stdin, then (after `graceMs`, default 1500) SIGTERM the process group, then SIGKILL. Resolves when exited. */
   kill(graceMs?: number): Promise<void>;
 }
 
@@ -134,7 +134,10 @@ export function spawnAgent(
         return;
       }
       child.stdin.end();
-      const t1 = setTimeout(() => signalGroup('SIGTERM'), Math.min(graceMs, 300));
+      // Time to wind down on its own once its input closes: an agent that stops its own
+      // process groups then (SIGTERM, then SIGKILL) must not be signalled in the middle of
+      // that, which would leave them running.
+      const t1 = setTimeout(() => signalGroup('SIGTERM'), graceMs);
       const t2 = setTimeout(() => signalGroup('SIGKILL'), graceMs + 1500);
       await exited;
       clearTimeout(t1);

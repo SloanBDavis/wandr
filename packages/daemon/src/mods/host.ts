@@ -21,7 +21,7 @@ import { mkdir, readdir, realpath, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createAcpAdapter } from '../agents/acp/index.ts';
-import { binEnvName, type AcpAgentConfig } from '../agents/acp/config.ts';
+import { binEnvName, entryTraits, type AcpAgentConfig } from '../agents/acp/config.ts';
 import type { AdapterRegistry, AgentAdapter, McpServer } from '../agents/types.ts';
 import { DAEMON_VERSION } from '../config.ts';
 import { describeError, log } from '../log.ts';
@@ -180,7 +180,7 @@ function acpConfig(h: ManifestHarness, dir: string): AcpAgentConfig {
     env: h.env ?? {},
     versionArgs: h.versionArgs === undefined ? ['--version'] : h.versionArgs,
     source: 'mod',
-    ...(h.monogram === undefined ? {} : { monogram: h.monogram }),
+    ...entryTraits(h),
   };
 }
 

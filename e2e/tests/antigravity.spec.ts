@@ -6,6 +6,7 @@
  */
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { Chat } from '../lib/chat.ts';
 import { expect, test } from '../lib/fixtures.ts';
 import { REPO } from '../lib/daemon.ts';
 import { lastText, newChat, searchAll, send, shot, waitTurn } from '../lib/ui.ts';
@@ -167,7 +168,7 @@ test('stopping sub-agents (manage_subagents) is not one, and ends the ones it st
   await expect(phone.page.locator('[data-testid="chat-item-tool"][data-tool="Sub-agents"]')).toHaveCount(2);
 });
 
-test('a command left running in the background: above the message box with its output, and the next message goes out', async ({
+test('a command left running in the background: above the message box with its output, and the next message waits for it', async ({
   phone,
 }) => {
   await newChat(phone, 'antigravity');
@@ -182,12 +183,15 @@ test('a command left running in the background: above the message box with its o
   await expect(sheet.locator('.tool-output')).toContainText('tick 2', { timeout: 8000 });
   await shot(phone, 'agy-background-command');
   await sheet.getByTestId('watch-close').click();
-  // The turn stays open while the command runs; a message goes out anyway.
+  // The turn stays open while the command runs. agy's step is still running then: a prompt
+  // would fail the turn ("got status CORTEX_STEP_STATUS_RUNNING"), so the message waits.
   await send(phone, 'are you there');
-  await expect(lastText(phone)).toContainText('You said: are you there', { timeout: 4000 });
-  await expect(phone.testId('chat-item-turn')).toHaveCount(1);
-  // It ends on its own, with agy's output.
+  await expect(phone.testId('queue')).toHaveCount(1);
+  await expect(phone.testId('chat-item-turn')).toHaveCount(0);
+  // The command ends on its own, with agy's output; then the message goes out.
+  await expect(lastText(phone)).toContainText('You said: are you there', { timeout: 10_000 });
   await waitTurn(phone, 2);
+  await expect(phone.testId('transcript')).not.toContainText('agent executor error');
   await expect(phone.testId('running-strip')).toHaveCount(0);
   const tool = phone.page.locator('[data-testid="chat-item-tool"][data-tool="Bash"]').first();
   await expect(tool).toHaveAttribute('data-status', 'done');
@@ -251,4 +255,21 @@ test('a new chat offers the commands and models of earlier sessions, even before
   }).toPass({ timeout: 20_000 });
   await phone.testId('composer-model').click();
   await expect(phone.testId('model-menu').getByTestId('model-fake-flash')).toBeVisible();
+});
+
+test('after a restart, a sub-agent of an earlier turn that works again leaves no second card', async ({
+  daemon,
+}) => {
+  const chat = await Chat.open(daemon, 'antigravity');
+  expect(await chat.turn('delegate the exploration')).toBe('completed');
+  const task = (): unknown[] => chat.of('tool').filter((t) => t['name'] === 'Task');
+  expect(task()).toHaveLength(1);
+  await daemon.restart();
+  const again = await chat.reopen(daemon);
+  // agy replays the conversation as it opens again; the chat has it already.
+  expect(await again.turn('ask the helper again')).toBe('completed');
+  expect(again.lastText()).toBe('The helper looked again.');
+  expect(again.of('tool').filter((t) => t['name'] === 'Task')).toHaveLength(1);
+  expect(again.of('tool').find((t) => t['title'] === 'ls test')).toMatchObject({ status: 'done' });
+  again.close();
 });

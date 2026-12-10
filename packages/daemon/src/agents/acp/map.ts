@@ -36,7 +36,7 @@ export interface AcpToolState {
   terminalOutput?: Map<string, { output: string; exitCode?: number | null }>;
   /** Unified Grok Build's call (acp/grok.ts): its name and tools are read its way. */
   xai?: boolean;
-  /** The call's `_meta`, merged (unified Grok Build only). */
+  /** The call's `_meta`, merged: wandr's conventions (see callMeta) and unified Grok Build's own. */
   meta?: Rec;
   /** The whole todo list after this call, when it updated only some (unified Grok Build). */
   todos?: Todo[];
@@ -68,12 +68,43 @@ export function mergeToolCall(prev: AcpToolState | undefined, u: Rec, xai = fals
   const name = xai ? xaiToolName(u) : str(u.name);
   if (name !== undefined) next.name = name;
   const meta = u['_meta'];
-  if (xai && isRec(meta)) next.meta = { ...next.meta, ...meta };
+  if (isRec(meta)) next.meta = { ...next.meta, ...meta };
   if (Array.isArray(u.content)) next.content = u.content.filter(isRec);
   if (Array.isArray(u.locations)) next.locations = u.locations.filter(isRec);
   if (u.rawInput !== undefined && u.rawInput !== null) next.rawInput = u.rawInput;
   if (u.rawOutput !== undefined && u.rawOutput !== null) next.rawOutput = u.rawOutput;
   return next;
+}
+
+/**
+ * What a call's (or an update's) `_meta` says by wandr's ACP conventions (docs/mods.md),
+ * at the top of `_meta` or under `_meta.wandr`: the call it belongs to (a sub-agent's
+ * Task), that it starts a sub-agent, that it goes on in the background, that it can be
+ * stopped alone.
+ */
+export function callMeta(meta: unknown): {
+  parent?: string;
+  subagent?: boolean;
+  background?: boolean;
+  stoppable?: boolean;
+} {
+  const m = rec(meta);
+  const w = rec(m['wandr']);
+  const parent = str(w.parentToolCallId) ?? str(m.parentToolCallId);
+  const flag = (k: string): boolean | undefined => {
+    const own = w[k];
+    if (typeof own === 'boolean') return own;
+    const top = m[k];
+    return typeof top === 'boolean' ? top : undefined;
+  };
+  const background = flag('background');
+  const stoppable = flag('stoppable');
+  return {
+    ...(parent ? { parent } : {}),
+    ...(w.role === 'subagent' || m.role === 'subagent' ? { subagent: true } : {}),
+    ...(background !== undefined ? { background } : {}),
+    ...(stoppable !== undefined ? { stoppable } : {}),
+  };
 }
 
 /** Plain text of one ContentBlock (text, resource links and embedded text resources). */
@@ -108,10 +139,27 @@ function firstStr(o: Rec, keys: string[]): string | undefined {
   return undefined;
 }
 
+/** The command in a tool's raw input, as the agent wrote it (string or argv array). */
+function rawCommand(input: Rec): unknown {
+  return input.command ?? input.cmd ?? input.commandLine ?? input.CommandLine; // CommandLine: Antigravity
+}
+
+/**
+ * An `execute` call that is a shell command: its input names one, it runs in a client
+ * terminal, or it has no input to show (the title is all there is). Another (a sandboxed
+ * code runner, say) keeps its input inspectable instead of becoming a one-line command.
+ */
+function isShellCall(t: AcpToolState): boolean {
+  const c = rawCommand(rec(t.rawInput));
+  if (typeof c === 'string' || Array.isArray(c)) return true;
+  if (t.content.some((x) => x.type === 'terminal')) return true;
+  return !isRec(t.rawInput) || Object.keys(t.rawInput).length === 0;
+}
+
 /** Shell command from a tool's raw input (string, argv array, or the title). */
 function commandOf(t: AcpToolState): string {
   const input = rec(t.rawInput);
-  const c = input.command ?? input.cmd ?? input.commandLine ?? input.CommandLine; // CommandLine: Antigravity
+  const c = rawCommand(input);
   let cmd: string | undefined;
   if (typeof c === 'string') cmd = c;
   else if (Array.isArray(c)) cmd = c.map(String).join(' ');
@@ -176,15 +224,17 @@ const REPORT =
   /^(?:Created At: [^\n]*\n(?:Completed At: [^\n]*\n)?(?:Command exited with code (-?\d+)\.\n)?\s*(?:Command output:\n)?|Command exited with code (-?\d+)\.\n\s*Command output:\n)/;
 
 export function commandReport(text: string): { output: string; exitCode?: number } {
-  const m = REPORT.exec(text);
-  if (m === null) return { output: text };
-  const output = text.slice(m[0].length).replaceAll('\r\n', '\n');
+  // Plain line ends whether or not a header came with it (Windows-style ones show as stray `\r`).
+  const plain = text.replaceAll('\r\n', '\n');
+  const m = REPORT.exec(plain);
+  if (m === null) return { output: plain };
+  const output = plain.slice(m[0].length);
   const code = m[1] ?? m[2];
   return code === undefined ? { output } : { output, exitCode: Number(code) };
 }
 
 /** Text a tool produced, without a command report's header. */
-function outputOf(t: AcpToolState): string {
+export function outputOf(t: AcpToolState): string {
   return commandReport(rawOutputText(t)).output;
 }
 
@@ -280,18 +330,35 @@ function toolStatus(s: string): ToolStatus {
 
 /** Name, title and detail for a tool call, normalized across agents by ACP's `kind`. */
 /**
- * A sub-agent the agent started (Antigravity's `invoke_subagent`, with its brief in
- * `Prompt`, a `Role` and a `TypeName`): a Task, named by its role.
+ * A call that starts a sub-agent: one that says so (`_meta.wandr.role: "subagent"`, or ACP
+ * kind `subagent`), a tool named for one (Antigravity's `invoke_subagent`), or a `Task`,
+ * `Agent` or `spawn…` tool with a brief (`task` or `prompt`) in its input.
+ */
+function startsSubagent(t: AcpToolState): boolean {
+  if (callMeta(t.meta).subagent === true || t.kind === 'subagent') return true;
+  const name = t.name ?? '';
+  // Not the tools that list, stop or define them (agy's manage_subagents, define_subagent).
+  if (/^(manage|define|list|kill|stop)_/i.test(name)) return false;
+  if (/subagent/i.test(name)) return true;
+  const input = rec(t.rawInput);
+  const brief = typeof input.task === 'string' || typeof input.prompt === 'string';
+  return brief && (/^(task|agent)$/i.test(name) || /^spawn/i.test(name));
+}
+
+/**
+ * A sub-agent the agent started (see startsSubagent; Antigravity's `invoke_subagent` has its
+ * brief in `Prompt`, a `Role` and a `TypeName`): a Task, named by its role or description.
  */
 export function subagentView(t: AcpToolState): { title: string; prompt?: string } | undefined {
-  // Not the tools that list, stop or define them (agy's manage_subagents, define_subagent).
-  if (!/subagent/i.test(t.name ?? '') || /^(manage|define|list|kill|stop)_/i.test(t.name ?? ''))
-    return undefined;
+  if (!startsSubagent(t)) return undefined;
   const input = rec(t.rawInput);
   const prompt = firstStr(input, ['Prompt', 'prompt', 'Task', 'task']);
-  const role = firstStr(input, ['Role', 'role']);
+  const role = firstStr(input, ['Role', 'role', 'description']);
   const type = firstStr(input, ['TypeName', 'subagent_type', 'type']);
-  const name = role ?? (prompt === undefined ? undefined : oneLine(prompt, 60)) ?? 'Sub-agent';
+  const name =
+    role ??
+    (prompt === undefined ? undefined : oneLine(prompt, 60)) ??
+    (/subagent/i.test(t.name ?? '') || t.title === '' ? 'Sub-agent' : oneLine(t.title, 60));
   return {
     title:
       // "general" and "self" (agy's copy of itself) say nothing about the job.
@@ -315,6 +382,7 @@ export function toolView(t: AcpToolState, cwd: string): { name: string; title: s
   if (manage) return { name: 'Sub-agents', title: manage.title };
   switch (t.kind) {
     case 'execute': {
+      if (!isShellCall(t)) return { name: t.name || 'Tool', title: oneLine(title, 80) };
       const command = commandOf(t);
       const cmdCwd = str(input.cwd) ?? str(input.workdir) ?? str(input.dir_path);
       const exitCode = exitCodeOf(t);

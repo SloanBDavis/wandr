@@ -3,6 +3,8 @@
  * and slash commands. An ACP agent only says these once a session exists, so a new chat
  * would have nothing to pick from; the last answer is kept (in
  * `<state>/acp-options.json`) and offered until the next session corrects it.
+ * Also what an agent said of itself as it started (`initialize`, wandr's conventions
+ * in `agentCapabilities._meta.wandr`, docs/mods.md), which the app shows before a chat.
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -11,10 +13,43 @@ import { stateDir } from '../../config.ts';
 import { isRecord } from '../../util/guards.ts';
 import { writeFileAtomic } from '../../util/files.ts';
 
+/** What an agent says of itself in `initialize` (`agentCapabilities._meta.wandr`). */
+export interface AcpAdvertised {
+  /** Its name where space is short (AgentAdapter.shortName). */
+  shortName?: string;
+  /** A session/prompt sent while one runs ends that one, and it turns to the new one (AcpAgentConfig.promptsAnytime). */
+  promptsAnytime?: boolean;
+  /** Its cancel stops its background work too (AcpAgentConfig.stopsBackground). */
+  stopsBackground?: boolean;
+  /** It takes `_wandr/steer`: a message for the turn that runs, which goes on. */
+  steer?: boolean;
+  /** …also while a tool call of its own is open. */
+  steerDuringTools?: boolean;
+  /** It takes `_wandr/stop_task` for a call it marked `stoppable`. */
+  stopTask?: boolean;
+}
+
+/** The capabilities in `v` (`agentCapabilities._meta.wandr`, or a kept copy), checked. */
+export function readAdvertised(v: unknown): AcpAdvertised {
+  if (!isRecord(v)) return {};
+  const out: AcpAdvertised = {};
+  const name = v['shortName'];
+  if (typeof name === 'string' && name.trim() !== '') out.shortName = name.trim().slice(0, 30);
+  if (v['promptsAnytime'] === true) out.promptsAnytime = true;
+  if (v['stopsBackground'] === true) out.stopsBackground = true;
+  const steer = v['steer'];
+  if (steer === true || isRecord(steer)) out.steer = true;
+  if (v['steerDuringTools'] === true || (isRecord(steer) && steer['duringToolCalls'] === true))
+    out.steerDuringTools = true;
+  if (v['stopTask'] === true) out.stopTask = true;
+  return out;
+}
+
 export interface AcpOptions {
   modelOptions?: ModelOption[];
   permissionModes?: PermissionMode[];
   commands?: SlashCommand[];
+  advertised?: AcpAdvertised;
 }
 
 let cache: Map<string, AcpOptions> | undefined;
@@ -40,7 +75,9 @@ function load(): Map<string, AcpOptions> {
               (c): c is SlashCommand => isRecord(c) && typeof c['name'] === 'string' && c['name'] !== '',
             )
           : undefined;
+        const advertised = readAdvertised(value['advertised']);
         cache.set(id, {
+          ...(Object.keys(advertised).length > 0 ? { advertised } : {}),
           ...(models && models.length > 0 ? { modelOptions: models } : {}),
           ...(modes && modes.length > 0 ? { permissionModes: modes } : {}),
           ...(commands && commands.length > 0 ? { commands } : {}),

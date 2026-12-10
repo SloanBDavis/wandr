@@ -86,11 +86,49 @@ Any agent that speaks the [Agent Client Protocol](https://github.com/agentclient
 ```
 
 - `id` and `command` are required: the command is a program on your PATH, an absolute path, or `./something` in the mod's folder. `name` is what the picker shows (the id when absent).
-- `args`, `env`: how to start it. `versionArgs`: what prints its version (default `--version`, `null` for none). `monogram`: two letters for its glyph.
+- `args`, `env`: how to start it. `versionArgs`: what prints its version (default `--version`, `null` for none). `monogram`: two letters for its glyph. `shortName`: its name where space is short.
+- How it behaves, where the agent cannot say so itself (below): `promptsAnytime` (a `session/prompt` sent while one runs ends that one and the agent turns to the new one, so a message typed during a turn goes out after the current step), `stopsBackground` (its cancel also stops what it runs in the background; the app warns before Stop), `loginArgs` (the arguments of its sign-in in a terminal, for the "log in first" notice when it advertises no terminal auth method), `errorReplyPrefix` (an agent message starting with this text that ends a turn is a failure: the turn ends as an error), `artifactRoots` (folders, absolute or `~/…`, it saves documents and images to: the ones it links to are shown in the chat) and `ptyTerminals` (the commands it runs through ACP's `terminal/create` get a pseudo-terminal instead of pipes).
 - `WANDR_<ID>_BIN` (for `acme`: `WANDR_ACME_BIN`) runs another binary in its place, as for the agents built into wandr.
 - Its id must not be the id of an agent wandr has (`claude`, `codex`, `gemini`, …), one in `agents.json`, or another mod's. If it is, the mod is not loaded and says why.
 
-It then works like the ACP agents built into wandr: models, modes, approvals, questions, slash commands and resuming come from the agent.
+It then works like the ACP agents built into wandr: models, modes, approvals, questions, slash commands and resuming come from the agent. wandr's MCP servers (its own tools, and the ones mods add with `wandr.tools`) come in `mcpServers` of `session/new`, `session/load` and `session/resume`.
+
+### wandr's conventions for ACP agents
+
+ACP v1 has no words for sub-agents, work in the background or messages that join a running turn. An agent that wants these in wandr can say them in `_meta`, ACP's extension field. An agent that does none of this works as before.
+
+**What it says of itself**, in its `initialize` answer:
+
+```json
+"agentCapabilities": {
+  "_meta": {
+    "wandr": {
+      "shortName": "Acme",
+      "promptsAnytime": false,
+      "stopsBackground": false,
+      "stopTask": true,
+      "steer": { "duringToolCalls": false }
+    }
+  }
+}
+```
+
+`shortName`, `promptsAnytime` and `stopsBackground` mean what they mean in the entry above (the entry wins where both say). The app shows them from the agent's last start on. `stopTask` and `steer` are below.
+
+**A tool call's `_meta.wandr`** (in `tool_call` and `tool_call_update`; each key may also stand at the top of `_meta`):
+
+- `role: "subagent"`: the call runs a sub-agent. It is shown as a sub-agent's card (its title from `rawInput.description`, else the call's title) until the call ends. Its last message is its report when the call itself returns no output.
+- `parentToolCallId`: the call belongs to that one. It is shown inside its card. A message of the sub-agent's (`agent_message_chunk`, `agent_thought_chunk`) carries the same key in its own `_meta`, and is shown in the card too, not in the chat.
+- `background: true`: the call goes on in the background. It stays open (`in_progress`) while it runs; the app shows it above the message box with its output, a turn may end while it runs, and Stop leaves it running unless the agent says `stopsBackground`. The agent ends it with an update of its own. While only such work runs, a message typed then is sent as a new `session/prompt` (an agent that refuses one while its turn is open should say `promptsAnytime: false` and not mark work it cannot take a prompt beside).
+- `stoppable: true`: the call can be stopped alone, when the agent also said `stopTask`. wandr then sends the request `_wandr/stop_task` `{ sessionId, toolCallId }`; the agent stops it, answers `{}`, and ends the call with an update (`failed`, with what it printed).
+
+**Messages for the running turn** (`steer`): a message typed while the agent works is sent at once as the request `_wandr/steer` `{ sessionId, prompt }` (`prompt` as in `session/prompt`). The agent answers `{}` once it has taken the message into the turn (between two steps, or while one of its tool calls runs too when it said `duringToolCalls: true`), and the turn goes on: the running `session/prompt` is answered when all of it is done. In the chat, the turn so far ends where the message was taken, and the rest is the message's turn. When the turn ended before the agent could take it, it answers with an error, and the message goes out as a prompt of its own.
+
+ACP sends extension methods with a leading `_`: an agent receives `_wandr/stop_task` and `_wandr/steer` as they are written here.
+
+**Long ids**: a `toolCallId` may be any length. wandr names its items with a short hash of one longer than 64 characters, and gives the agent its own id back.
+
+**Commands in terminals wandr runs** (`terminal/create`): through pipes, as UTF-8 text; a command line with spaces or shell syntax and no `args` runs in the user's login shell. A tool call may name its terminal after the command started, or after it ended: what it printed is shown all the same. Stopping such a call alone stops its process group (`SIGTERM`, then `SIGKILL`), as `terminal/kill` and `terminal/release` do. A terminal that needs a TTY asks for one with `_meta.wandr.pty` in `terminal/create` (`true`, or `{ "cols": 120, "rows": 40 }`); `ptyTerminals` in the entry gives every one of the agent's a TTY.
 
 ## Daemon code
 
