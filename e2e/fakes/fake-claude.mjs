@@ -781,6 +781,61 @@ scenario(/dev server/i, async (t) => {
   return 'started';
 });
 
+// A command in the background that fails: the CLI ends its output file with how it exited,
+// tells the host (task_notification, with a summary) and the model (a <task-notification>,
+// kept in the session file as a queued command).
+scenario(/broken build in the background/i, async (t) => {
+  t.newMessage();
+  const file = path.join(os.tmpdir(), `fake-claude-bg-${randomUUID()}.output`);
+  fs.writeFileSync(file, '');
+  const input = { command: 'make bild', description: 'Build', run_in_background: true };
+  const id = await t.toolUse('Bash', input);
+  t.endMessage('tool_use');
+  const taskId = `bg${randomUUID().replace(/-/g, '').slice(0, 8)}`;
+  t.toolResult(
+    id,
+    `Command running in background with ID: ${taskId}. Output is being written to: ${file}. You will be notified when it completes.`,
+    { structured: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: taskId } },
+  );
+  setTimeout(() => {
+    fs.appendFileSync(file, "make: *** No rule to make target 'bild'.  Stop.\n\n[exited with code 2]\n");
+    const summary = 'Background command "Build" failed with exit code 2';
+    persist({
+      type: 'queue-operation',
+      operation: 'enqueue',
+      timestamp: new Date().toISOString(),
+      content: `<task-notification>\n<task-id>${taskId}</task-id>\n<tool-use-id>${id}</tool-use-id>\n<output-file>${file}</output-file>\n<status>failed</status>\n<summary>${summary}</summary>\n</task-notification>`,
+    });
+    out({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: taskId,
+      tool_use_id: id,
+      status: 'failed',
+      output_file: file,
+      summary,
+    });
+  }, 1500);
+  t.newMessage();
+  await t.text('The build runs in the background.');
+  t.endMessage('end_turn');
+  return 'started';
+});
+
+// A command for the background that needs approval: stopped while it is asked about, it
+// never started.
+scenario(/guarded watcher/i, async (t) => {
+  t.newMessage();
+  const input = { command: 'npm run watch', description: 'Watch', run_in_background: true };
+  const id = await t.toolUse('Bash', input);
+  t.endMessage('tool_use');
+  await gate(t, 'Bash', input, id);
+  t.newMessage();
+  await t.text('Not started.');
+  t.endMessage('end_turn');
+  return 'asked';
+});
+
 // A permission request that arrives after the turn ended (as from a background task).
 let lateAskAfterTurn = false;
 scenario(/late ask/i, async (t) => {
@@ -1248,6 +1303,93 @@ scenario(/^background report$/, async (t) => {
   await t.text('The helper counted 3 files.');
   t.endMessage('end_turn');
   return 'reported';
+});
+
+// A sub-agent in the background that the conversation sends a message while it works
+// (SendMessage): the CLI starts the same task again, for the SendMessage call. The agent's
+// card is still the Agent call, and it ends when the agent does.
+scenario(/helper woken by a message/i, async (t) => {
+  t.newMessage();
+  const input = {
+    description: 'Count the files',
+    prompt: 'Count the files and report back.',
+    subagent_type: 'general-purpose',
+    run_in_background: true,
+  };
+  const id = await t.toolUse('Agent', input);
+  t.endMessage('tool_use');
+  const agentId = `a${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  const task = {
+    task_id: agentId,
+    task_type: 'local_agent',
+    subagent_type: 'general-purpose',
+    description: input.description,
+  };
+  sys({ subtype: 'background_tasks_changed', tasks: [task] });
+  sys({ subtype: 'task_started', ...task, tool_use_id: id, is_backgrounded: true, prompt: input.prompt });
+  t.toolResult(
+    id,
+    [
+      {
+        type: 'text',
+        text: `Async agent launched successfully. (This tool result is internal metadata.)\nagentId: ${agentId} (internal ID - do not mention to user.)\nThe agent is working in the background.`,
+      },
+    ],
+    { structured: { status: 'async_launched', agentId } },
+  );
+  const sub = makeTurn();
+  sub.parent = id;
+  sub.agentId = agentId;
+  startSubagent(agentId, id, input.description, input.prompt);
+  void (async () => {
+    await sleep(2500);
+    sub.assistant({ type: 'text', text: 'Counted again: 3 files.' });
+    sys({ subtype: 'task_notification', task_id: agentId, status: 'completed', summary: '' });
+    sys({ subtype: 'background_tasks_changed', tasks: [] });
+  })();
+  t.newMessage();
+  const send = await t.toolUse('SendMessage', { to: agentId, message: 'Count the hidden files too.' });
+  t.endMessage('tool_use');
+  sys({
+    subtype: 'task_started',
+    ...task,
+    tool_use_id: send,
+    is_backgrounded: true,
+    prompt: 'Count the hidden files too.',
+  });
+  t.toolResult(send, 'Message sent.', { structured: { success: true } });
+  t.newMessage();
+  await t.text('I asked the helper to count the hidden files too.');
+  t.endMessage('end_turn');
+  return 'sent';
+});
+
+// A sub-agent whose answer streams, as the CLI streams a sub-agent's tokens (stream events
+// with its parent_tool_use_id).
+scenario(/streaming helper/i, async (t) => {
+  t.newMessage();
+  const taskInput = {
+    description: 'Describe the repo',
+    prompt: 'Describe the repo.',
+    subagent_type: 'general-purpose',
+  };
+  const id = await t.toolUse('Task', taskInput);
+  t.endMessage('tool_use');
+  const sub = makeTurn();
+  sub.parent = id;
+  sub.agentId = randomUUID().replace(/-/g, '').slice(0, 17);
+  startSubagent(sub.agentId, id, taskInput.description, taskInput.prompt);
+  sub.newMessage();
+  const report = 'The repo holds a small web app with its tests and a README that explains how to run it.';
+  await sub.text(report, { delay: 60 });
+  sub.endMessage('end_turn');
+  t.toolResult(id, [{ type: 'text', text: report }], {
+    structured: { status: 'completed', agentId: sub.agentId, totalToolUseCount: 0 },
+  });
+  t.newMessage();
+  await t.text('The helper described the repo.');
+  t.endMessage('end_turn');
+  return 'described';
 });
 
 // "slow agent": the sub-agent's command takes a few seconds (long enough to watch it run).

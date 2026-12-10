@@ -609,7 +609,7 @@ class ClaudeSession implements AgentSession {
         // A background command ended (newer CLIs say so here as well as to the model).
         const id = str(msg.task_id);
         const how = str(msg.status);
-        if (id && how) this.mapper.endBackground(id, how);
+        if (id && how) this.mapper.endBackground(id, how, str(msg.summary));
         return;
       }
       default:

@@ -222,27 +222,7 @@ export async function loadClaudeTranscript(
   image?: (data: string) => ImageRef | undefined,
 ): Promise<ChatItem[]> {
   const text = await readFile(file, 'utf8');
-  const entries = parseLines(text, false, false);
-  const byUuid = new Map<string, Rec>();
-  let leaf: Rec | undefined;
-  for (const e of entries) {
-    const uuid = str(e.uuid);
-    if (!uuid) continue;
-    byUuid.set(uuid, e);
-    if ((e.type === 'user' || e.type === 'assistant') && e.isSidechain !== true) leaf = e;
-  }
-  const chain: Rec[] = [];
-  const seen = new Set<string>();
-  let cur = leaf;
-  while (cur) {
-    const uuid = str(cur.uuid) ?? '';
-    if (seen.has(uuid)) break;
-    seen.add(uuid);
-    chain.push(cur);
-    const parent = str(cur.parentUuid) ?? str(cur.logicalParentUuid);
-    cur = parent ? byUuid.get(parent) : undefined;
-  }
-  chain.reverse();
+  const chain = branch(parseLines(text, false, false), false);
 
   const items = new Map<string, ChatItem>();
   const order: string[] = [];
@@ -286,11 +266,89 @@ export async function loadClaudeTranscript(
     // compact_boundary entries are skipped: the summary that follows is not shown either.
   }
   await replaySubagents(file, chain, mapper);
+  // How what ran in the background ended: the CLI's notifications to the model (kept in the
+  // file as queued commands and prompts, JSON-escaped, which the parser reads through).
+  mapper.onTaskNotifications(text);
+  mapper.endReplay();
   mapper.endTurn('completed');
   const all = order.map((id) => items.get(id)).filter((i): i is ChatItem => i !== undefined);
   // Tools from the old run that never finished will not finish now.
   for (const item of all) if (item.kind === 'tool' && item.status === 'running') item.status = 'error';
-  return all.length > maxItems ? all.slice(all.length - maxItems) : all;
+  return lastItems(all, maxItems);
+}
+
+/**
+ * Follows the parentUuid chain from the newest leaf (the main thread's, or with `sidechain`
+ * a sub-agent's), so rewound branches are left out. Oldest first.
+ */
+function branch(entries: Rec[], sidechain: boolean): Rec[] {
+  const byUuid = new Map<string, Rec>();
+  let leaf: Rec | undefined;
+  for (const e of entries) {
+    const uuid = str(e.uuid);
+    if (!uuid) continue;
+    byUuid.set(uuid, e);
+    if ((e.type === 'user' || e.type === 'assistant') && (e.isSidechain === true) === sidechain) leaf = e;
+  }
+  const chain: Rec[] = [];
+  const seen = new Set<string>();
+  let cur = leaf;
+  while (cur) {
+    const uuid = str(cur.uuid) ?? '';
+    if (seen.has(uuid)) break;
+    seen.add(uuid);
+    chain.push(cur);
+    const parent = str(cur.parentUuid) ?? str(cur.logicalParentUuid);
+    cur = parent ? byUuid.get(parent) : undefined;
+  }
+  return chain.toReversed();
+}
+
+function parentOf(i: ChatItem): string | undefined {
+  return 'parentId' in i ? i.parentId : undefined;
+}
+
+/**
+ * The newest items, about `max` of them: whole top-level items, each with everything nested
+ * in it (a sub-agent's items come after the main thread's, and must not outlive its card).
+ */
+function lastItems(all: ChatItem[], max: number): ChatItem[] {
+  if (all.length <= max) return all;
+  const byId = new Map(all.map((i) => [i.id, i]));
+  /** The top-level item `i` is nested in (itself when it is one); undefined when orphaned. */
+  const rootOf = (i: ChatItem): string | undefined => {
+    let cur = i;
+    const seen = new Set<string>();
+    for (let p = parentOf(cur); p !== undefined; p = parentOf(cur)) {
+      const next = byId.get(p);
+      if (next === undefined || seen.has(p)) return undefined;
+      seen.add(p);
+      cur = next;
+    }
+    return cur.id;
+  };
+  const size = new Map<string, number>();
+  const roots = new Map<string, string | undefined>();
+  for (const i of all) {
+    const root = rootOf(i);
+    roots.set(i.id, root);
+    if (root !== undefined) size.set(root, (size.get(root) ?? 0) + 1);
+  }
+  const keep = new Set<string>();
+  let count = 0;
+  for (let n = all.length - 1; n >= 0; n--) {
+    const i = all[n];
+    if (i === undefined || parentOf(i) !== undefined) continue;
+    const s = size.get(i.id) ?? 1;
+    // The newest is kept whatever its size.
+    if (keep.size > 0 && count + s > max) break;
+    keep.add(i.id);
+    count += s;
+  }
+  return all.filter((i) => {
+    const root = roots.get(i.id);
+    return root !== undefined && keep.has(root);
+  });
 }
 
 /** agentId -> the tool_use id whose result names it (`toolUseResult.agentId` of an Agent/Task call). */
@@ -333,7 +391,9 @@ async function replaySubagents(file: string, chain: Rec[], mapper: ClaudeMapper)
       // no meta file: fall back to the agentId in the starting call's result
     }
     try {
-      const entries = parseLines(await readFile(path.join(dir, `agent-${id}.jsonl`), 'utf8'), false, false);
+      const lines = parseLines(await readFile(path.join(dir, `agent-${id}.jsonl`), 'utf8'), false, false);
+      // Its own rewound branches are left out too.
+      const entries = branch(lines, true);
       return { id, toolUseId, entries };
     } catch {
       return undefined;

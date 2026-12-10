@@ -39,6 +39,8 @@ interface StreamBlock {
   text: string;
   shown: boolean;
   done: boolean;
+  /** The Task call of the sub-agent writing it (absent: the main thread). */
+  parentId: string | undefined;
 }
 
 const DENIAL_PREFIXES = [
@@ -55,7 +57,8 @@ export class ClaudeMapper {
   private readonly texts = new Map<string, TextItem | ThinkingItem>();
   private readonly blocks = new Map<string, StreamBlock>();
   private readonly blockCount = new Map<string, number>();
-  private currentMsg: string | undefined;
+  /** The message being streamed, per thread: the main one ('') and each sub-agent's (its Task call). */
+  private readonly currentMsg = new Map<string, string>();
   private turnTools = new Set<string>();
   /** Tool ids the user denied through us. */
   readonly denied = new Set<string>();
@@ -71,6 +74,11 @@ export class ClaudeMapper {
   private readonly agents = new Map<string, string>();
   /** The CLI keeps a list of background tasks (`background_tasks_changed`); older ones do not. */
   private taskList = false;
+  /**
+   * The last thing each sub-agent said, by its Task call: a sub-agent in the background ends
+   * without a result of its call, and this is its report.
+   */
+  private readonly reports = new Map<string, string>();
 
   constructor(
     private readonly sink: Sink,
@@ -87,7 +95,11 @@ export class ClaudeMapper {
       else delete tool.stoppable;
       item = tool;
       this.tools.set(tool.id, tool);
-    } else if (item.kind === 'text' || item.kind === 'thinking') this.texts.set(item.id, item);
+    } else if (item.kind === 'text' || item.kind === 'thinking') {
+      this.texts.set(item.id, item);
+      if (item.kind === 'text' && item.parentId !== undefined && !item.streaming && item.text.trim())
+        this.reports.set(item.parentId, item.text);
+    }
     this.sink.upsert(item);
   }
 
@@ -98,38 +110,39 @@ export class ClaudeMapper {
   // ------------------------------------------------------------ streaming
 
   onStreamEvent(evValue: unknown, parentToolUseId: string | null): void {
-    if (parentToolUseId) return; // sub-agent tokens: their tool calls arrive as full messages
+    // A sub-agent's tokens stream too, into its own message (its items go inside its Task card).
+    const thread = parentToolUseId ?? '';
+    const parentId = parentToolUseId ?? undefined;
+    const under = parentId !== undefined ? { parentId } : {};
     const ev = rec(evValue);
     switch (ev.type) {
-      case 'message_start':
-        this.currentMsg = str(rec(ev.message).id) ?? this.currentMsg;
+      case 'message_start': {
+        const id = str(rec(ev.message).id);
+        if (id) this.currentMsg.set(thread, id);
         return;
+      }
       case 'content_block_start': {
-        const msg = this.currentMsg;
+        const msg = this.currentMsg.get(thread);
         const index = num(ev.index);
         if (!msg || index === undefined) return;
         const cb = rec(ev.content_block);
         const itemId = `${msg}:${index}`;
         const type = str(cb.type);
+        const block = { itemId, shown: false, done: false, parentId };
         if (type === 'text') {
           const text = str(cb.text) ?? '';
-          this.blocks.set(itemId, { kind: 'text', itemId, text, shown: true, done: false });
-          this.upsert({ kind: 'text', id: itemId, ts: Date.now(), text, streaming: true });
+          this.blocks.set(itemId, { ...block, kind: 'text', text, shown: true });
+          this.upsert({ kind: 'text', id: itemId, ts: Date.now(), text, streaming: true, ...under });
         } else if (type === 'thinking') {
           const text = str(cb.thinking) ?? '';
           const shown = text.length > 0;
-          this.blocks.set(itemId, { kind: 'thinking', itemId, text, shown, done: false });
-          if (shown) this.upsert({ kind: 'thinking', id: itemId, ts: Date.now(), text, streaming: true });
+          this.blocks.set(itemId, { ...block, kind: 'thinking', text, shown });
+          if (shown)
+            this.upsert({ kind: 'thinking', id: itemId, ts: Date.now(), text, streaming: true, ...under });
         } else if (type === 'tool_use' || type === 'server_tool_use') {
           const id = str(cb.id);
           const name = str(cb.name) ?? 'tool';
-          this.blocks.set(itemId, {
-            kind: 'tool_use',
-            itemId: id ?? itemId,
-            text: '',
-            shown: false,
-            done: false,
-          });
+          this.blocks.set(itemId, { ...block, kind: 'tool_use', itemId: id ?? itemId, text: '' });
           if (id && !HIDDEN_TOOLS.has(name) && !this.tools.has(id)) {
             const view = describeTool(name === 'web_search' ? 'WebSearch' : name, {}, this.cwd);
             this.rawNames.set(id, name);
@@ -141,15 +154,16 @@ export class ClaudeMapper {
               name: view.name,
               title: view.name,
               status: 'running',
+              ...under,
             });
           }
         } else {
-          this.blocks.set(itemId, { kind: 'other', itemId, text: '', shown: false, done: false });
+          this.blocks.set(itemId, { ...block, kind: 'other', text: '' });
         }
         return;
       }
       case 'content_block_delta': {
-        const msg = this.currentMsg;
+        const msg = this.currentMsg.get(thread);
         const index = num(ev.index);
         if (!msg || index === undefined) return;
         const block = this.blocks.get(`${msg}:${index}`);
@@ -167,6 +181,7 @@ export class ClaudeMapper {
             ts: Date.now(),
             text: block.text,
             streaming: true,
+            ...under,
           });
         } else if (block.kind === 'text' || block.kind === 'thinking') {
           const item = this.texts.get(block.itemId);
@@ -176,7 +191,7 @@ export class ClaudeMapper {
         return;
       }
       case 'content_block_stop': {
-        const msg = this.currentMsg;
+        const msg = this.currentMsg.get(thread);
         const index = num(ev.index);
         if (!msg || index === undefined) return;
         const block = this.blocks.get(`${msg}:${index}`);
@@ -199,14 +214,21 @@ export class ClaudeMapper {
         ts: prev?.ts ?? Date.now(),
         text: block.text,
         streaming: false,
+        ...(block.parentId !== undefined ? { parentId: block.parentId } : {}),
       });
     }
   }
 
-  /** Close every still-streaming block (turn ended, interrupted, crashed). */
-  closeStreams(): void {
-    for (const block of this.blocks.values()) this.finishBlock(block);
-    this.blocks.clear();
+  /**
+   * Close still-streaming blocks (turn ended, interrupted, crashed): those of the turn, or
+   * `all`, with those of sub-agents still at work in the background.
+   */
+  closeStreams(all = false): void {
+    for (const [key, block] of this.blocks) {
+      if (!all && block.parentId !== undefined && this.inBackgroundAgent(block.parentId)) continue;
+      this.finishBlock(block);
+      this.blocks.delete(key);
+    }
   }
 
   // ------------------------------------------------------- full messages
@@ -363,16 +385,16 @@ export class ClaudeMapper {
       let outputText = text;
       let detail = tool.detail;
       const s = rec(structured);
+      // A command started in the background answers at once, saying where its output goes:
+      // that says nothing of how it exits (its task notification does).
+      const bg = !isError && rawName === 'Bash' ? backgroundTask(text) : undefined;
       if ((rawName === 'Bash' || rawName === 'PowerShell') && isRec(structured)) {
         const stdout = str(s.stdout) ?? '';
         const stderr = str(s.stderr) ?? '';
         if (!isError && (stdout || stderr))
           outputText = stderr ? `${stdout}${stdout ? '\n' : ''}${stderr}` : stdout;
-        if (detail?.type === 'command') {
-          const exitCode = bashExitCode(text, isError);
-          detail = { ...detail, ...(exitCode !== undefined ? { exitCode } : {}) };
-        }
-      } else if (detail?.type === 'command') {
+      }
+      if (detail?.type === 'command' && bg === undefined) {
         const exitCode = bashExitCode(text, isError);
         if (exitCode !== undefined) detail = { ...detail, exitCode };
       }
@@ -386,22 +408,32 @@ export class ClaudeMapper {
         const d = fileDiff(rawName, rec(tool.input), this.cwd, original);
         if (d) detail = d;
       }
-      // A sub-agent started in the background: the card stays running (see `agents`).
+      // A sub-agent started in the background: the card stays running (see `agents`). What
+      // the call answers is the CLI's internal note, never shown: the report is what the
+      // sub-agent says last.
       const agentId =
-        this.live && !isError && (rawName === 'Task' || rawName === 'Agent') ? asyncAgentId(text) : undefined;
+        !isError && (rawName === 'Task' || rawName === 'Agent') ? asyncAgentId(text) : undefined;
       if (agentId !== undefined) {
-        this.agents.set(agentId, id);
-        this.upsert({ ...tool, status: 'running' });
+        if (!this.agents.has(agentId)) this.agents.set(agentId, id);
+        this.upsert({ ...tool, status: 'running', output: undefined, outputTruncated: undefined });
         continue;
       }
-      // A command started in the background: its call returns at once, saying where its
-      // output goes. The card stays running and shows that file as it grows.
-      const bg = this.live && !isError && rawName === 'Bash' ? backgroundTask(text) : undefined;
+      // A command started in the background: the card stays running and shows its output
+      // file as it grows (live; a replay has only what the call answered).
       if (bg !== undefined) {
-        if (detail?.type === 'command') detail = { ...detail, background: true };
+        if (detail?.type === 'command') {
+          const { exitCode: _launch, ...rest } = detail;
+          detail = { ...rest, background: true };
+        }
         // Followed first: the card then knows its task (stoppable).
-        this.followBackground(id, bg.taskId, bg.file);
-        this.upsert({ ...tool, status: 'running', output: '', ...(detail ? { detail } : {}) });
+        if (this.live) this.followBackground(id, bg.taskId, bg.file);
+        else this.background.set(bg.taskId, { toolId: id, stop: () => {} });
+        this.upsert({
+          ...tool,
+          status: 'running',
+          output: this.live ? '' : text,
+          ...(detail ? { detail } : {}),
+        });
         continue;
       }
       // Stopping a background command (TaskStop, KillShell) ends its card.
@@ -504,10 +536,14 @@ export class ClaudeMapper {
     return undefined;
   }
 
-  /** A sub-agent started in the background (the CLI's `task_started`), or woken again. */
+  /**
+   * A sub-agent started in the background (the CLI's `task_started`), or woken again: by
+   * something it started ending, or by a SendMessage to it. Its card stays the call that
+   * started it, so that card is the one that ends with it.
+   */
   startAgent(taskId: string, toolId: string): void {
     if (!this.live || !this.tools.has(toolId)) return;
-    this.agents.set(taskId, toolId);
+    if (!this.agents.has(taskId)) this.agents.set(taskId, toolId);
     this.agentRunning(taskId, true);
   }
 
@@ -530,14 +566,25 @@ export class ClaudeMapper {
   private agentRunning(taskId: string, running: boolean, failed = false): void {
     const toolId = this.agents.get(taskId);
     const tool = toolId === undefined ? undefined : this.tools.get(toolId);
-    if (tool === undefined) return;
+    if (tool === undefined || toolId === undefined) return;
     if (running && tool.status !== 'running') this.upsert({ ...tool, status: 'running' });
-    else if (!running && tool.status === 'running')
-      this.upsert({ ...tool, status: failed ? 'error' : 'done' });
+    else if (!running && tool.status === 'running') {
+      // Its report: the last thing it said (its call answered long ago, with an internal note).
+      const report = this.reports.get(toolId);
+      const { output, truncated } = truncateOutput(report ?? tool.output ?? '');
+      this.upsert({
+        ...tool,
+        status: failed ? 'error' : 'done',
+        ...(output ? { output, outputTruncated: truncated || undefined } : {}),
+      });
+    }
   }
 
-  /** A background command or sub-agent ended (the CLI's task notification) or was stopped. */
-  endBackground(taskId: string, how: string): void {
+  /**
+   * A background command or sub-agent ended (the CLI's task notification) or was stopped.
+   * `summary`: the notification's, which says how a command exited ("… (exit code 0)").
+   */
+  endBackground(taskId: string, how: string, summary?: string): void {
     if (this.agents.has(taskId)) {
       const failed = how === 'failed' || how === 'error';
       // A sub-agent says it is done when its turn ends, even with commands of its own still
@@ -550,19 +597,25 @@ export class ClaudeMapper {
     if (task === undefined) return;
     task.stop();
     this.background.delete(taskId);
-    void task.read().then(() => {
+    const settle = (): void => {
       const tool = this.tools.get(task.toolId);
-      if (tool === undefined || tool.status !== 'running') return undefined;
+      if (tool === undefined || tool.status !== 'running') return;
       const failed = how === 'failed' || how === 'error';
+      // The CLI ends the output file with "[exited with code N]" too.
+      const exitCode = exitCodeIn(summary ?? '') ?? exitCodeIn(tool.output?.slice(-200) ?? '');
       this.upsert({
         ...tool,
         status: failed ? 'error' : 'done',
         ...(how === 'stopped' || how === 'killed'
           ? { output: `${tool.output ?? ''}${tool.output ? '\n' : ''}Stopped` }
           : {}),
+        ...(tool.detail?.type === 'command' && exitCode !== undefined
+          ? { detail: { ...tool.detail, exitCode } }
+          : {}),
       });
-      return undefined;
-    });
+    };
+    if (task.read === undefined) settle();
+    else void task.read().then(settle);
   }
 
   /**
@@ -570,10 +623,12 @@ export class ClaudeMapper {
    * ends (`<task-id>…</task-id>`, `<status>completed|failed|killed</status>`).
    */
   onTaskNotifications(text: string): void {
-    for (const m of text.matchAll(/<task-id>([^<]+)<\/task-id>[\s\S]*?<status>([^<]+)<\/status>/g)) {
-      const id = m[1]?.trim();
-      const status = m[2]?.trim();
-      if (id && status && status !== 'running' && status !== 'pending') this.endBackground(id, status);
+    for (const block of text.split('<task-notification>').slice(1)) {
+      const id = /<task-id>([^<]+)<\/task-id>/.exec(block)?.[1]?.trim();
+      const status = /<status>([^<]+)<\/status>/.exec(block)?.[1]?.trim();
+      const summary = /<summary>([^<]*)<\/summary>/.exec(block)?.[1];
+      if (id && status && status !== 'running' && status !== 'pending')
+        this.endBackground(id, status, summary);
     }
   }
 
@@ -592,13 +647,24 @@ export class ClaudeMapper {
     for (const taskId of [...this.agents.keys(), ...this.background.keys()])
       this.endBackground(taskId, 'failed');
     this.agents.clear();
+    this.closeStreams(true);
   }
 
-  /** The call belongs to a sub-agent still running in the background. */
-  private inBackgroundAgent(tool: ToolItem): boolean {
+  /**
+   * The end of a replayed conversation: what ran in the background then, and was never said
+   * to end in it, is over now (the CLI that ran it is gone). Sub-agents get their report.
+   */
+  endReplay(): void {
+    for (const taskId of [...this.agents.keys(), ...this.background.keys()])
+      this.endBackground(taskId, 'completed');
+    this.agents.clear();
+  }
+
+  /** `parentId` is, or is inside, a sub-agent still running in the background. */
+  private inBackgroundAgent(parentId: string | undefined): boolean {
     const running = new Set(this.agents.values());
     const seen = new Set<string>();
-    let parent = tool.parentId;
+    let parent = parentId;
     while (parent !== undefined && !seen.has(parent)) {
       if (running.has(parent) && this.tools.get(parent)?.status === 'running') return true;
       seen.add(parent);
@@ -614,11 +680,11 @@ export class ClaudeMapper {
     for (const id of this.turnTools) {
       const tool = this.tools.get(id);
       if (tool?.status === 'running') {
-        const input = rec(tool.input);
-        // A background command outlives the turn: its card ends when the command does.
-        if (input.run_in_background === true) continue;
+        // A background command or sub-agent outlives the turn once it started: its card ends
+        // when it does. One stopped before it started (at its approval) ends with the turn.
+        if (this.taskOf(id) !== undefined) continue;
         // So do the calls of a sub-agent in the background (an interrupt spares it).
-        if (this.inBackgroundAgent(tool)) continue;
+        if (this.inBackgroundAgent(tool.parentId)) continue;
         this.upsert({
           ...tool,
           status: 'error',
@@ -631,7 +697,8 @@ export class ClaudeMapper {
 
 interface BackgroundTask {
   toolId: string;
-  read: () => Promise<void>;
+  /** Reads its output file into the card (absent in a replay: nothing to follow). */
+  read?: () => Promise<void>;
   stop: () => void;
 }
 
@@ -657,6 +724,13 @@ export function backgroundTask(text: string): { taskId: string; file: string } |
   const taskId = m?.[1];
   const file = m?.[2]?.replace(/[.,;]+$/, '');
   return taskId && file ? { taskId, file } : undefined;
+}
+
+/** The exit code in "… (exit code 1)", "… failed with exit code 127" or "[exited with code 0]". */
+function exitCodeIn(text: string): number | undefined {
+  const all = [...text.matchAll(/\bexit(?:ed with)? code (\d+)/g)];
+  const code = all.at(-1)?.[1];
+  return code === undefined ? undefined : Number(code);
 }
 
 export function tsOf(entry: Rec): number {
