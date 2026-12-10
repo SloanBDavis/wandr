@@ -12,14 +12,17 @@
  *
  * Pi runs its tools without asking (it has no permission modes); an extension can ask
  * the user, and those questions are QuestionItems here. A message sent during a turn
- * waits here and goes out when Pi has settled, like the other harnesses' queues.
+ * waits in the core's queue and goes out when Pi has settled (no `acceptsMessage`).
+ *
+ * The MCP servers wandr gives agents reach Pi through a small extension (`-e`) that
+ * registers them (`pi.registerMcpServer`, pi 0.99 and newer).
  *
  * Pi needs Node.js 22.19 or newer (and 23.8 or newer on 23): its launcher runs the
  * `node` on PATH, so a computer whose first `node` is older gets one that is new
  * enough put first on Pi's PATH (piPath).
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import type {
@@ -35,7 +38,14 @@ import type {
   TextItem,
   ToolItem,
 } from '@wandr/protocol';
-import type { AgentAdapter, AgentEvents, AgentSession, AgentStartOptions, ProcessRoot } from '../types.ts';
+import type {
+  AgentAdapter,
+  AgentEvents,
+  AgentSession,
+  AgentStartOptions,
+  McpServer,
+  ProcessRoot,
+} from '../types.ts';
 import {
   StatusTracker,
   arr,
@@ -51,6 +61,7 @@ import {
   type Rec,
 } from '../shared/common.ts';
 import { childEnv, pidsOf, runQuick, spawnAgent, type SpawnedAgent } from '../shared/proc.ts';
+import { stateDir } from '../../config.ts';
 import { findPiSession, listPiResumable, loadPiTranscript, piHistory } from './history.ts';
 import { finishTool, modelKey, resultImages, resultText, splitModel, toolView } from './map.ts';
 
@@ -212,6 +223,39 @@ interface PendingUi {
   uiId: string;
   method: string;
   question: string;
+  /** The choices it offered: an answered or cancelled card still shows them. */
+  options: Array<{ label: string }>;
+}
+
+/** The extension that gives Pi wandr's MCP servers (WANDR_PI_MCP_SERVERS: name, command, args, env). */
+const MCP_EXTENSION = `// Written by wandr: registers the MCP servers of the wandr chat Pi runs in.
+export default function (pi) {
+  if (typeof pi.registerMcpServer !== 'function') return;
+  let servers = [];
+  try {
+    servers = JSON.parse(process.env.WANDR_PI_MCP_SERVERS || '[]');
+  } catch {
+    return;
+  }
+  for (const s of servers) pi.registerMcpServer(s.name, { command: s.command, args: s.args, env: s.env });
+}
+`;
+
+/** The `-e` arguments and environment that give Pi `servers` (none: nothing to add). */
+function mcpLaunch(servers: McpServer[]): { args: string[]; env: Record<string, string> } {
+  if (servers.length === 0) return { args: [], env: {} };
+  const file = path.join(stateDir(), 'pi-mcp-extension.mjs');
+  try {
+    if (!existsSync(file) || readFileSync(file, 'utf8') !== MCP_EXTENSION) {
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, MCP_EXTENSION);
+    }
+  } catch {
+    return { args: [], env: {} };
+  }
+  // Pi takes letters, digits, `_` and `-` in a server's name.
+  const list = servers.map((s) => ({ ...s, name: s.name.replace(/[^\w-]/g, '_') }));
+  return { args: ['-e', file], env: { WANDR_PI_MCP_SERVERS: JSON.stringify(list) } };
 }
 
 class PiSession implements AgentSession {
@@ -225,7 +269,6 @@ class PiSession implements AgentSession {
   /** Levels set so far: a state asked for before the last one has an old level. */
   private effortsSet = 0;
   private envPath: string | undefined;
-  private readonly queue: Array<{ text: string; attachments: Attachment[] | undefined }> = [];
   private readonly waiters = new Map<string, { resolve: (r: Rec) => void; reject: (e: Error) => void }>();
   private cmdSeq = 0;
   private readonly inst = randomUUID().slice(0, 8);
@@ -292,9 +335,15 @@ class PiSession implements AgentSession {
     const args = ['--mode', 'rpc', '--session-id', this.sessionId];
     if (this.model) args.push('--model', this.model);
     if (this.effort) args.push('--thinking', this.effort);
+    const mcp = mcpLaunch(this.opts.mcpServers ?? []);
+    args.push(...mcp.args);
     const proc = spawnAgent(piBin(env), args, {
       cwd: this.opts.cwd,
-      env: { ...childEnv(this.opts.env, []), ...(this.envPath === undefined ? {} : { PATH: this.envPath }) },
+      env: {
+        ...childEnv(this.opts.env, []),
+        ...mcp.env,
+        ...(this.envPath === undefined ? {} : { PATH: this.envPath }),
+      },
       onLine: (v) => this.onLine(v),
       onInputLost: () =>
         this.lost(
@@ -369,8 +418,6 @@ class PiSession implements AgentSession {
     this.cancelUi();
     if (this.disposed) return;
     this.notice('error', text);
-    // First: the end of a turn sends what is queued, which would start pi again.
-    this.queue.length = 0;
     if (this.turn) this.finishTurn('error', text);
     this.status.crashed = true;
     this.status.turnActive = false;
@@ -384,7 +431,6 @@ class PiSession implements AgentSession {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
-    this.queue.length = 0;
     const proc = this.proc;
     this.proc = undefined;
     for (const w of this.waiters.values()) w.reject(new Error('Session is closed'));
@@ -553,7 +599,11 @@ class PiSession implements AgentSession {
     t.output += num(u.output) ?? 0;
     t.cost += num(rec(u.cost).total) ?? 0;
     const context = input + (num(u.cacheRead) ?? 0) + (num(u.cacheWrite) ?? 0) + (num(u.output) ?? 0);
-    if (context > 0) t.context = context;
+    if (context > 0) {
+      t.context = context;
+      // How full the context is, as the turn goes (the turn's footer says it again at the end).
+      if (this.contextWindow) this.events.meta({ context: { tokens: context, window: this.contextWindow } });
+    }
     if (m.stopReason === 'error') t.error = providerError(str(m.errorMessage));
   }
 
@@ -629,8 +679,6 @@ class PiSession implements AgentSession {
     });
     this.status.turnActive = false;
     this.status.emit();
-    const next = this.queue.shift();
-    if (next) void this.prompt(next.text, next.attachments);
   }
 
   /** Nothing stays open past its turn (or its session): streaming text, running tools, questions. */
@@ -692,7 +740,7 @@ class PiSession implements AgentSession {
       questions: [{ question, options, multiSelect: false }],
       status: 'pending',
     };
-    this.ui.set(item.id, { uiId, method, question });
+    this.ui.set(item.id, { uiId, method, question, options });
     this.status.pending.add(item.id);
     this.events.upsert(item);
     this.status.emit();
@@ -715,7 +763,7 @@ class PiSession implements AgentSession {
       kind: 'question',
       id: itemId,
       ts: Date.now(),
-      questions: [{ question: p.question, options: [], multiSelect: false }],
+      questions: [{ question: p.question, options: p.options, multiSelect: false }],
       status: 'answered',
       answers,
     });
@@ -730,7 +778,7 @@ class PiSession implements AgentSession {
         kind: 'question',
         id: itemId,
         ts: Date.now(),
-        questions: [{ question: p.question, options: [], multiSelect: false }],
+        questions: [{ question: p.question, options: p.options, multiSelect: false }],
         status: 'cancelled',
       });
     }
@@ -752,16 +800,10 @@ class PiSession implements AgentSession {
 
   async send(text: string, attachments?: Attachment[]): Promise<void> {
     if (this.disposed) throw new Error('Session is closed');
-    if (this.turn) {
-      this.queue.push({ text, attachments });
-      this.status.emit(true);
-      return;
-    }
     await this.prompt(text, attachments);
   }
 
   async interrupt(): Promise<void> {
-    this.queue.length = 0;
     this.cancelUi();
     if (!this.turn) {
       this.status.emit();
