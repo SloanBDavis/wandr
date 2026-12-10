@@ -136,7 +136,7 @@ struct ChatTests {
       try await waitUntil("snapshot") { chat.loaded }
       await client.sendChat(s.id, text: "helpers at work")
       /// The latest state of the tool call whose input has this description.
-      func tool(_ description: String) -> ToolItem? {
+      let tool: @MainActor (String) -> ToolItem? = { description in
         chat.allItems.compactMap { if case .tool(let t) = $0, t.input?["description"]?.stringValue == description { t } else { nil } }.last
       }
       try await waitUntil("both stoppable") { tool("Watch the logs")?.canStop == true && tool("Watch the sources")?.canStop == true }
