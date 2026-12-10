@@ -34,6 +34,88 @@
   min-width: 0;
 }
 
+/* Find in the chat (find.tsx): under the top bar, over the transcript as it scrolls (a sticky
+   box keeps clear of the scroller's padding, which already makes room for the bar). */
+.find-anchor {
+  position: sticky;
+  z-index: 6;
+  top: 0;
+  height: 0;
+}
+
+.find-bar {
+  position: absolute;
+  top: 0;
+  right: var(--gutter);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: min(380px, calc(100% - 2 * var(--gutter)));
+  height: 38px;
+  padding: 0 4px 0 12px;
+  border-radius: 12px;
+  color: var(--label-3);
+}
+
+.find-input {
+  flex: 1;
+  min-width: 0;
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--label);
+  font: 400 14px/1 var(--font);
+  outline: none;
+}
+
+.find-input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.find-count {
+  flex: none;
+  margin: 0 4px;
+  font: 500 12px/1 var(--font);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.find-btn {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--label-2);
+  cursor: pointer;
+}
+
+.find-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+@media (hover: hover) {
+  .find-btn:hover:not(:disabled) {
+    background: var(--fill-3);
+    color: var(--label);
+  }
+}
+
+::highlight(wandr-find) {
+  background-color: color-mix(in srgb, #facc15 38%, transparent);
+}
+
+::highlight(wandr-find-current) {
+  background-color: #f59e0b;
+  color: #000;
+}
+
 .transcript-more {
   display: grid;
   place-items: center;
@@ -818,6 +900,7 @@
 }
 
 .cmd-box {
+  position: relative;
   border-radius: 12px;
   background: var(--code-bg);
   box-shadow: inset 0 0 0 0.5px var(--code-border);
@@ -844,10 +927,91 @@
 }
 
 .tool-output {
+  position: relative;
   border-radius: 12px;
   background: var(--code-bg);
   box-shadow: inset 0 0 0 0.5px var(--code-border);
   overflow: hidden;
+}
+
+/* A command's output, read from its end: the earlier lines are asked for above it. */
+.tool-more.top {
+  border-top: 0;
+  border-bottom: 0.5px solid var(--code-border);
+}
+
+/* Watching one command, its output is the sheet's: whole, and the sheet scrolls (and follows) it. */
+.watch-body .tool-output pre {
+  max-height: none;
+}
+
+/* Copy, where there is a pointer: shown while it is over what it copies. A phone has none,
+   except for the output of the command it watches. */
+.hover-copy {
+  display: none;
+  position: absolute;
+  z-index: 1;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: var(--card);
+  box-shadow: inset 0 0 0 0.5px var(--code-border);
+  color: var(--label-2);
+  cursor: pointer;
+  transition: opacity 120ms;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .hover-copy {
+    display: grid;
+    opacity: 0;
+  }
+
+  .tool-output:hover > .out-copy,
+  .cmd-box:hover > .cmd-copy,
+  .bubble-line:hover > .bubble-copy,
+  .hover-copy:focus-visible {
+    opacity: 1;
+  }
+
+  .hover-copy:hover {
+    color: var(--label);
+  }
+}
+
+.watch-body .out-copy {
+  display: grid;
+  opacity: 1;
+}
+
+.out-copy,
+.cmd-copy {
+  top: 6px;
+  right: 6px;
+}
+
+.tool-more.top ~ .out-copy {
+  top: 42px;
+}
+
+/* Beside the bubble, in the margin on its left. */
+.bubble-line {
+  position: relative;
+  display: flex;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.bubble-copy {
+  top: 50%;
+  right: 100%;
+  margin-right: 6px;
+  background: none;
+  box-shadow: none;
+  transform: translateY(-50%);
 }
 
 .tool-output pre {
@@ -939,6 +1103,7 @@
 
 /* Diff view */
 .diff {
+  position: relative;
   border-radius: 12px;
   background: var(--code-bg);
   box-shadow: inset 0 0 0 0.5px var(--code-border);
@@ -1010,6 +1175,89 @@
   font-size: 11.5px;
   padding-top: 3px !important;
   padding-bottom: 3px !important;
+}
+
+/* Highlighted as code: the row's color says added or removed, the tokens say the rest. */
+.diff.hl .d-add .d-t,
+.diff.hl .d-del .d-t,
+.diff.hl .d-t.s-add,
+.diff.hl .d-t.s-del {
+  color: var(--label);
+}
+
+/* Side by side or one column (only where the window is wide): over the diff's corner. */
+.diff-mode {
+  position: absolute;
+  z-index: 1;
+  top: 4px;
+  right: 4px;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: var(--card);
+  box-shadow: inset 0 0 0 0.5px var(--code-border);
+  color: var(--label-2);
+  cursor: pointer;
+  transition: opacity 120ms;
+}
+
+.diff-mode[aria-pressed='true'] {
+  color: var(--ink);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .diff-mode {
+    opacity: 0;
+  }
+
+  .diff:hover > .diff-mode,
+  .diff-mode:focus-visible {
+    opacity: 1;
+  }
+}
+
+.diff.split table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.diff.split col.c-n {
+  width: 44px;
+}
+
+.diff.split .d-t {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diff.split .d-t + .d-n {
+  border-left: 0.5px solid var(--code-border);
+}
+
+.diff.split .s-add {
+  background: var(--diff-add);
+}
+
+.diff.split .s-del {
+  background: var(--diff-del);
+}
+
+.diff.split .s-none {
+  background: color-mix(in srgb, var(--label) 3%, transparent);
+}
+
+.diff.split .d-t.s-add,
+.diff.split .s-add .d-s {
+  color: var(--diff-add-text);
+}
+
+.diff.split .d-t.s-del,
+.diff.split .s-del .d-s {
+  color: var(--diff-del-text);
 }
 
 /* Todo */
@@ -1258,7 +1506,15 @@
   margin: 0 0 12px;
 }
 
+/* Its steps as in the chat: groups of calls, folded thoughts, what it said. */
 .task-full .task-children {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+}
+
+.task-full .task-children .task-card {
   margin: 0;
 }
 
@@ -1294,21 +1550,6 @@
   border-left: 2px solid var(--fill);
 }
 
-.tool-row.nested .tool-head {
-  min-height: 38px;
-  padding: 5px 4px;
-}
-
-.tool-row.nested .tool-icon {
-  width: 24px;
-  height: 24px;
-  border-radius: 8px;
-}
-
-.tool-row.nested .tool-body {
-  padding: 0 4px 8px;
-}
-
 .task-more {
   padding: 6px 4px 8px;
   border: 0;
@@ -1326,17 +1567,6 @@
 .task-say .md {
   font-size: 14.5px;
   color: var(--label-2);
-}
-
-.task-thought {
-  display: -webkit-box;
-  overflow: hidden;
-  padding: 4px;
-  color: var(--label-3);
-  font: italic 400 13.5px/1.4 var(--font);
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
 }
 
 .task-children .task-card {

@@ -207,7 +207,10 @@ test('resuming restores the sub-agent tool calls inside the agent card', async (
   const sheet = phone.testId('watch-sheet');
   await task.getByTestId('task-open').click();
   await expect(sheet.getByTestId('task-say')).toHaveText('Looking at the top level first.');
-  await expect(sheet.getByTestId('task-thought')).toHaveText('A listing is enough here.');
+  // Its thoughts fold, as in the chat.
+  const thought = sheet.getByTestId('task-thought');
+  await thought.locator('.thinking-head').click();
+  await expect(thought.locator('.thinking-body')).toHaveText('A listing is enough here.');
   await expect(phone.page.getByText('Looking at the top level first.')).toHaveCount(1);
   await sheet.getByTestId('watch-close').click();
   await expect(sheet).toBeHidden();

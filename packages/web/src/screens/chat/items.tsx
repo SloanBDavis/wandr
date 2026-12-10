@@ -10,6 +10,7 @@ import { Icon } from '../../ui/icons';
 import { toast } from '../../ui/overlay';
 import { Thumbs } from '../../ui/thumbs';
 import { TurnChangesChip } from './changes';
+import { useReveal } from './find';
 import { Markdown } from './md';
 
 const srcPics = (urls: string[]): Pic[] => urls.map((src, i) => ({ key: `${i}:${src.slice(-24)}`, src }));
@@ -18,10 +19,14 @@ const srcPics = (urls: string[]): Pic[] => urls.map((src, i) => ({ key: `${i}:${
  * A message wandr wrote for the agent (UserItem.from), e.g. a pull request's failed
  * checks: not the user's bubble, a quiet line that opens to the full text.
  */
-function WandrNote({ text }: { text: string }): JSX.Element {
+function WandrNote({ id, text }: { id: string; text: string }): JSX.Element {
   const [open, setOpen] = useState(false);
+  useReveal(
+    (m) => m.id === id,
+    () => setOpen(true),
+  );
   return (
-    <div class={`wandr-note ${open ? 'open' : ''}`} data-testid="chat-item-wandr">
+    <div class={`wandr-note ${open ? 'open' : ''}`} data-testid="chat-item-wandr" data-item={id}>
       <button type="button" class="wandr-note-head" aria-expanded={open} onClick={() => setOpen(!open)}>
         <span class="wandr-note-text">Sent to the agent: {text}</span>
         <Icon name={open ? 'up' : 'down'} size={12} stroke={2.5} class="wandr-note-chev" />
@@ -44,7 +49,7 @@ export function UserBubble({
 }): JSX.Element | null {
   const u = item.value;
   if (u.kind !== 'user') return null;
-  if (u.from === 'wandr') return <WandrNote text={u.text} />;
+  if (u.from === 'wandr') return <WandrNote id={u.id} text={u.text} />;
   // Newer daemons send refs; older ones inline the bytes (or drop them: say how many).
   const pics = u.images?.length
     ? picsOf(sessionId, u.images)
@@ -55,7 +60,7 @@ export function UserBubble({
     ? 0
     : (u.attachments ?? []).filter((a) => !a.data && a.mediaType.startsWith('image/')).length;
   return (
-    <div class="msg-user" data-testid="chat-item-user">
+    <div class="msg-user" data-testid="chat-item-user" data-item={u.id}>
       <Thumbs pics={pics} variant="bubble" />
       {missing > 0 && (
         <div class="bubble-att-note">
@@ -72,7 +77,20 @@ export function UserBubble({
           ))}
         </div>
       )}
-      {u.text && <div class="bubble">{u.text}</div>}
+      {u.text && (
+        <div class="bubble-line">
+          <button
+            type="button"
+            class="hover-copy bubble-copy"
+            aria-label="Copy this message"
+            title="Copy this message"
+            onClick={() => void copyText(u.text).then((ok) => ok && toast('Copied', 'check'))}
+          >
+            <Icon name="copy" size={13} stroke={2} />
+          </button>
+          <div class="bubble">{u.text}</div>
+        </div>
+      )}
     </div>
   );
 }
@@ -114,7 +132,7 @@ export function TextBlock({
   const t = item.value;
   if (t.kind !== 'text') return null;
   return (
-    <div class="msg-text" data-testid="chat-item-text" data-streaming={t.streaming}>
+    <div class="msg-text" data-testid="chat-item-text" data-streaming={t.streaming} data-item={t.id}>
       <Markdown text={t.text} streaming={t.streaming} />
       {t.images?.length ? <Thumbs pics={picsOf(sessionId, t.images)} variant="inline" /> : null}
       {!t.streaming && t.text.trim() !== '' && (
@@ -132,15 +150,26 @@ export function TextBlock({
   );
 }
 
-export function ThinkingBlock({ item }: { item: Signal<ChatItem> }): JSX.Element | null {
+export function ThinkingBlock({
+  item,
+  testid = 'chat-item-thinking',
+}: {
+  item: Signal<ChatItem>;
+  testid?: string;
+}): JSX.Element | null {
   const t = item.value;
   const [open, setOpen] = useState(false);
+  useReveal(
+    (m) => m.id === t.id,
+    () => setOpen(true),
+  );
   if (t.kind !== 'thinking') return null;
   const last = t.text.trim().split('\n').pop() ?? '';
   return (
     <div
       class={`thinking ${open ? 'open' : ''} ${t.streaming ? 'live' : ''}`}
-      data-testid="chat-item-thinking"
+      data-testid={testid}
+      data-item={t.id}
     >
       <button type="button" class="thinking-head" aria-expanded={open} onClick={() => setOpen(!open)}>
         <span class="thinking-label">{t.streaming ? 'Thinking' : 'Thought process'}</span>
@@ -159,7 +188,7 @@ export function NoticeRow({ item }: { item: Signal<ChatItem> }): JSX.Element | n
   const n = item.value;
   if (n.kind !== 'notice') return null;
   return (
-    <div class={`notice lvl-${n.level}`} data-testid="chat-item-notice">
+    <div class={`notice lvl-${n.level}`} data-testid="chat-item-notice" data-item={n.id}>
       <Icon name={n.level === 'info' ? 'info' : 'warn'} size={14} stroke={2.1} />
       <span>{n.text}</span>
     </div>

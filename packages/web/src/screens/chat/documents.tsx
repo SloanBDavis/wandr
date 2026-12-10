@@ -109,7 +109,7 @@ export function DocumentCard({
   const ready = d.text !== undefined;
   const review = d.requestFeedback === true && ready && waitsForReview(chat, t.id, sessionId);
   return (
-    <div class="doc-card" data-testid="chat-item-document" data-status={t.status}>
+    <div class="doc-card" data-testid="chat-item-document" data-status={t.status} data-item={t.id}>
       <button
         type="button"
         class="doc-open"
