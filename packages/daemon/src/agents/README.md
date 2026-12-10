@@ -29,6 +29,13 @@ If the agent has an ACP mode, you don't need any new code.
   the header of `acp/config.ts`). An entry with a preset's id overrides that
   preset, and `"disabled": true` hides it.
 
+What ACP v1 leaves out (sub-agents, work in the background, stopping one call,
+messages for a running turn) an agent can say with wandr's conventions in
+`_meta`, read by `acp/index.ts` and `acp/map.ts` (`callMeta`); they are
+documented for agent authors in docs/mods.md ("wandr's conventions for ACP
+agents"). An entry can also say how an agent behaves where it cannot say so
+itself (`promptsAnytime`, `stopsBackground`, …; see `parseAgentEntry`).
+
 ## Adding a native harness
 
 Write a native harness when the agent has its own protocol and no ACP mode,
