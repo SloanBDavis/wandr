@@ -119,8 +119,10 @@ test('Claude Code: watching a command that runs, the sheet follows its output un
   const top = await body.evaluate((e) => e.scrollTop);
   const away = await fromEnd(body);
   expect(away).toBeGreaterThan(8);
-  await expect(out).toContainText('change 14', { timeout: 5000 });
-  // Not pulled back to the end: where the reader put it, with the new lines below.
+  // More output comes after that (lines land every few hundred ms)...
+  const height = await body.evaluate((e) => e.scrollHeight);
+  await expect.poll(() => body.evaluate((e) => e.scrollHeight), { timeout: 5000 }).toBeGreaterThan(height);
+  // ...and the view is not pulled back to the end: where the reader put it, the new lines below.
   expect(await body.evaluate((e) => e.scrollTop)).toBe(top);
   expect(await fromEnd(body)).toBeGreaterThan(away);
   // Back at the end: followed again.
