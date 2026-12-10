@@ -8,10 +8,18 @@
  * refs/wandr/checkpoints/<chat>/<turn>/{start,end}, so gc never prunes it;
  * `git for-each-ref refs/wandr` lists them, and deleting the chat removes them.
  *
- * A snapshot that takes longer than its budget is given up: that turn shows no
- * changes rather than holding up the agent. Untracked files over MAX_UNTRACKED_BYTES
- * are left out: every snapshot would otherwise copy them into the user's object
- * store again, kept there by the refs for KEEP_TURNS turns.
+ * One look over the working tree (`git status`) finds what differs from the
+ * index; only those files are read into the copy. Untracked files over
+ * MAX_UNTRACKED_BYTES are left out: every snapshot would otherwise copy them into
+ * the user's object store again, kept there by the refs for KEEP_TURNS turns.
+ *
+ * The message that starts a turn waits for the start snapshot only a moment
+ * (see ChatSession): in a big repository the agent gets it while the snapshot is
+ * still being taken. Such a snapshot may have read a file the agent changed
+ * since, and would then hide that change: once it is taken, the files it read
+ * (and their folders) are looked at, and if any changed after the message went
+ * out, that turn shows no changes. So does a snapshot that takes longer than its
+ * budget. Wrong changes are never shown; missing ones sometimes are.
  *
  * A message the agent takes in the middle of a turn becomes the next turn: it
  * follows the one that runs, and starts from that one's end snapshot. So does a
@@ -20,7 +28,7 @@
  */
 import { copyFile, lstat, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { GitDiff, TurnChanges } from '@wandr/protocol';
 import { log } from '../log.ts';
 import { Serial } from '../util/serial.ts';
@@ -30,7 +38,7 @@ import { git, GitError, gitText, splitZ } from './run.ts';
 import { parseNumstat } from './status.ts';
 
 const PREFIX = 'refs/wandr/checkpoints';
-/** How long the snapshot at the start of a turn may hold up the message, all steps together. */
+/** How long the snapshot at the start of a turn may take, all steps together. */
 const START_BUDGET_MS = 2000;
 const END_BUDGET_MS = 15_000;
 /** A turn that starts this soon after the last one ended starts from its end snapshot. */
@@ -40,10 +48,15 @@ const KEEP_TURNS = 100;
 /** Untracked files bigger than this stay out of snapshots (a dataset, a build left lying around). */
 const MAX_UNTRACKED_BYTES = 20 * 1024 * 1024;
 /**
- * What listing the untracked files may print. More means a repository with no
- * .gitignore for its dependencies: the snapshot is given up, not made of them all.
+ * What listing the changed and untracked files may print. More means a repository
+ * with no .gitignore for its dependencies: the snapshot is given up, not made of them all.
  */
-const MAX_UNTRACKED_LIST = 2 * 1024 * 1024;
+const MAX_STATUS_LIST = 2 * 1024 * 1024;
+/**
+ * A file changed this long before the message went out may still be the agent's:
+ * some file systems keep times to the second.
+ */
+const CLOCK_SLACK_MS = 1000;
 
 /** Who made a snapshot: not the user (who may have no identity configured). */
 const IDENTITY = {
@@ -55,20 +68,56 @@ const IDENTITY = {
 
 const SAFE = /^[A-Za-z0-9_-]{1,64}$/;
 
-/** Untracked files (not ignored) too big to snapshot, relative to the top level. */
-async function bigUntracked(repo: Repo, timeoutMs: number): Promise<string[]> {
+/**
+ * What differs from the index in the working tree, in one look: changed and deleted
+ * tracked files, and untracked ones (not ignored), relative to the top level.
+ */
+async function changedPaths(
+  repo: Repo,
+  env: Record<string, string>,
+  timeoutMs: number,
+): Promise<{ tracked: string[]; untracked: string[] }> {
   let out: string;
   try {
-    out = await gitText(repo.root, ['ls-files', '--others', '--exclude-standard', '-z'], {
-      timeoutMs,
-      maxBytes: MAX_UNTRACKED_LIST,
-    });
+    out = await gitText(
+      repo.root,
+      [
+        'status',
+        '--porcelain=v2',
+        '-z',
+        '--untracked-files=all',
+        '--no-renames',
+        // A submodule counts when its commit changed (what a snapshot records), not its files.
+        '--ignore-submodules=dirty',
+      ],
+      { env, timeoutMs, maxBytes: MAX_STATUS_LIST },
+    );
   } catch (err) {
     if (err instanceof GitError && err.message.endsWith('output too large'))
-      throw new GitError('too many untracked files to snapshot', null, '');
+      throw new GitError('too many changed files to snapshot', null, '');
     throw err;
   }
-  const paths = splitZ(out);
+  const tracked: string[] = [];
+  const untracked: string[] = [];
+  const records = splitZ(out);
+  for (let i = 0; i < records.length; i++) {
+    const r = records[i] ?? '';
+    const f = r.split(' ');
+    // 1 XY sub mH mI mW hH hI path; 2 XY … Xscore path NUL origPath; u XY sub m1 m2 m3 mW h1 h2 h3 path
+    if (r.startsWith('1 ') || r.startsWith('2 ')) {
+      const two = r.startsWith('2 ');
+      if (two) i += 1;
+      // Y: the working tree against the index. What is only staged is in the copy already.
+      if (f[1]?.[1] !== '.') tracked.push(f.slice(two ? 9 : 8).join(' '));
+    } else if (r.startsWith('u ')) tracked.push(f.slice(10).join(' '));
+    // An untracked repository inside this one is listed as its folder.
+    else if (r.startsWith('? ')) untracked.push(r.slice(2).replace(/\/$/, ''));
+  }
+  return { tracked, untracked };
+}
+
+/** Untracked files small enough to snapshot (see MAX_UNTRACKED_BYTES). */
+async function smallEnough(repo: Repo, paths: string[]): Promise<string[]> {
   const sizes = await Promise.all(
     paths.map((p) =>
       lstat(join(repo.root, p)).then(
@@ -77,11 +126,17 @@ async function bigUntracked(repo: Repo, timeoutMs: number): Promise<string[]> {
       ),
     ),
   );
-  return paths.filter((_, i) => (sizes[i] ?? 0) > MAX_UNTRACKED_BYTES);
+  return paths.filter((_, i) => (sizes[i] ?? 0) <= MAX_UNTRACKED_BYTES);
+}
+
+/** A snapshot: its commit, and the files read into it (the others are as in the index). */
+interface Snapshot {
+  commit: string;
+  read: string[];
 }
 
 /** A commit of the working tree as it is now (ignored files and big untracked ones left out). */
-async function snapshot(repo: Repo, budgetMs: number): Promise<string> {
+async function snapshot(repo: Repo, budgetMs: number): Promise<Snapshot> {
   const deadline = Date.now() + budgetMs;
   // What the next step may take: the budget is for the whole snapshot, not for each step.
   const left = (): number => {
@@ -95,14 +150,27 @@ async function snapshot(repo: Repo, budgetMs: number): Promise<string> {
     // A copy of the real index: its stat data spares reading files that did not change.
     await copyFile(join(repo.gitDir, 'index'), index).catch(() => undefined);
     const env = { GIT_INDEX_FILE: index, ...IDENTITY };
-    const big = await bigUntracked(repo, left());
-    // The pathspecs on stdin: there may be more big files than a command line holds.
-    const spec = ['.', ...big.map((p) => `:(exclude,literal)${p}`)];
-    await git(
-      repo.root,
-      ['add', '--all', '--ignore-errors', '--pathspec-from-file=-', '--pathspec-file-nul'],
-      { env, timeoutMs: left(), stdin: `${spec.join('\0')}\0` },
-    );
+    const { tracked, untracked } = await changedPaths(repo, env, left());
+    const read = [...tracked, ...(await smallEnough(repo, untracked))];
+    if (read.length > 0) {
+      // The paths on stdin: there may be more than a command line holds.
+      try {
+        await git(repo.root, ['update-index', '--add', '--remove', '-z', '--stdin'], {
+          env,
+          timeoutMs: left(),
+          stdin: `${read.join('\0')}\0`,
+        });
+      } catch (err) {
+        // A file it cannot read (another user's): add what can be read, as `git add` does.
+        if (!(err instanceof GitError) || err.code === null) throw err;
+        const spec = read.map((p) => `:(literal)${p}`);
+        await git(
+          repo.root,
+          ['add', '--all', '--ignore-errors', '--pathspec-from-file=-', '--pathspec-file-nul'],
+          { env, timeoutMs: left(), stdin: `${spec.join('\0')}\0`, okCodes: [1] },
+        );
+      }
+    }
     const tree = (await gitText(repo.root, ['write-tree'], { env, timeoutMs: left() })).trim();
     const parent = repo.hasHead ? ['-p', 'HEAD'] : [];
     const commit = await gitText(
@@ -110,10 +178,34 @@ async function snapshot(repo: Repo, budgetMs: number): Promise<string> {
       ['commit-tree', '--no-gpg-sign', tree, ...parent, '-m', 'wandr checkpoint'],
       { env, timeoutMs: left() },
     );
-    return commit.trim();
+    return { commit: commit.trim(), read };
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   }
+}
+
+/**
+ * Whether any of `paths`, or a folder they are in, changed at `since` or later. By
+ * the status change time too: a file moved or copied with its old modification time
+ * gets a new one. A file that is gone is told by its folder; a folder that is gone
+ * counts as changed.
+ */
+async function changedSince(repo: Repo, paths: readonly string[], since: number): Promise<boolean> {
+  const files = new Set(paths);
+  const look = new Set<string>();
+  for (const p of paths) {
+    look.add(p);
+    look.add(dirname(p));
+  }
+  const times = await Promise.all(
+    [...look].map((p) =>
+      lstat(join(repo.root, p)).then(
+        (st) => Math.max(st.ctimeMs, st.mtimeMs),
+        () => (files.has(p) ? 0 : Number.POSITIVE_INFINITY),
+      ),
+    ),
+  );
+  return times.some((t) => t >= since - CLOCK_SLACK_MS);
 }
 
 const refOf = (chat: string, turn: string, end: 'start' | 'end'): string =>
@@ -133,6 +225,8 @@ export class Checkpoints {
   private readonly queue = new Serial();
   /** End snapshots asked for and not taken yet. */
   private ending = 0;
+  /** The start snapshot asked for last, and when its message went out, if before it was taken. */
+  private taking: { turn: string; sentAt?: number } | undefined;
 
   private serial<T>(op: () => Promise<T>): Promise<T> {
     return this.queue.run(op);
@@ -152,7 +246,10 @@ export class Checkpoints {
     return this.repo;
   }
 
-  /** Before turn `turn` starts (a user message id). Never fails; may take up to its budget. */
+  /**
+   * Before turn `turn` starts (a user message id). Never fails; may take up to its
+   * budget. Its message may go out before it is done: say so with `sending`.
+   */
   start(turn: string): Promise<void> {
     if (this.ending > 0) {
       // The last turn's end is being taken (which may take a while): this turn starts
@@ -166,6 +263,8 @@ export class Checkpoints {
       });
       return Promise.resolve();
     }
+    const mark: { turn: string; sentAt?: number } = { turn };
+    this.taking = mark;
     return this.serial(async () => {
       this.started = undefined;
       // A turn that starts afresh: whatever was taken in the middle of the last one is past.
@@ -182,11 +281,24 @@ export class Checkpoints {
         if (repo === undefined) return;
         // A repository may get its first commit during the chat.
         if (!repo.hasHead) repo = this.repo = (await findRepo(this.cwd)) ?? repo;
-        this.started = { turn, commit: await snapshot(repo, START_BUDGET_MS) };
+        const snap = await snapshot(repo, START_BUDGET_MS);
+        // Taken while the agent had the message already: what it read must be as it was before.
+        if (mark.sentAt !== undefined && (await changedSince(repo, snap.read, mark.sentAt))) {
+          log.debug(`a file changed while the start of a turn was taken in ${this.chatId}: no checkpoint`);
+          return;
+        }
+        this.started = { turn, commit: snap.commit };
       } catch (err) {
         log.debug(`no checkpoint at the start of a turn in ${this.chatId}`, err);
+      } finally {
+        if (this.taking === mark) this.taking = undefined;
       }
     });
+  }
+
+  /** The message of turn `turn` goes to the agent now, maybe before `start` is done. */
+  sending(turn: string): void {
+    if (this.taking?.turn === turn) this.taking.sentAt ??= Date.now();
   }
 
   /** Turn `turn` (a user message id) was taken in the middle of the turn that runs: it comes after it. */
@@ -241,7 +353,7 @@ export class Checkpoints {
     // Taken even when this turn has no start: the next turn may start from it.
     if (repo === undefined) return undefined;
     try {
-      const commit = await snapshot(repo, END_BUDGET_MS);
+      const { commit } = await snapshot(repo, END_BUDGET_MS);
       this.lastEnd = { commit, at: Date.now() };
       // The next turn was sent during this one: it starts where this one ends.
       if (follower !== undefined) this.started = { turn: follower, commit };
