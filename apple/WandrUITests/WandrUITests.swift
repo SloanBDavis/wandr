@@ -432,10 +432,13 @@ final class WandrUITests: XCTestCase {
       again.click()
       again.typeText("hello there")
       inPage("Send").click()
-      // The ring is drawn right under the send button, in the composer's bar.
+      // The ring sits in the composer's bar; where exactly depends on the layout, so it is
+      // found by what it shows (its percentage) rather than by an offset from the send button.
       XCTAssertTrue(pageSays("21%", within: 30), "no context ring after a turn")
-      let onRing = inPage("Send").coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-        .withOffset(CGVector(dx: -8, dy: 40))
+      let pct = app.webViews.descendants(matching: .staticText)
+        .matching(NSPredicate(format: "value == %@ OR label == %@", "21%", "21%")).firstMatch
+      XCTAssertTrue(pct.waitForExistence(timeout: 5), "the context ring's percentage is not in the page")
+      let onRing = pct.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
       onRing.hover()
       let hovered = pageSays("42k / 200k", within: 5)
       shot("06-shell-context-hover")
