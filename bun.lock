@@ -46,7 +46,7 @@
     },
     "packages/mod-api": {
       "name": "@wandr/mod-api",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "devDependencies": {
         "typescript": "^5.6.0",
       },
