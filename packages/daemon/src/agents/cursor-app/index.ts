@@ -28,7 +28,7 @@ import type { SessionManager } from '../../sessions/manager.ts';
 import { ChatSession } from '../../sessions/chat.ts';
 import { cursorInstalled } from '../../cursor/hooks.ts';
 import { computerIdleMs } from '../../cursor/idle.ts';
-import { isRec, oneLine, str, type Rec } from '../shared/common.ts';
+import { isRec, num, oneLine, rec, str, truncateOutput, type Rec } from '../shared/common.ts';
 import { countPatch, unifiedDiff } from '../shared/diff.ts';
 import type { AgentAdapter, AgentEvents, AgentSession, AgentStartOptions } from '../types.ts';
 
@@ -216,8 +216,9 @@ export class CursorBridge {
       }
       case 'postToolUse':
       case 'postToolUseFailure': {
-        const tool = toolItem(input, event === 'postToolUseFailure', now);
-        if (tool) up(tool);
+        const result = toolItem(input, event === 'postToolUseFailure', now);
+        if (result) up(result.item);
+        if (result?.pid !== undefined) this.followShell(id, result.item, result.pid);
         return {};
       }
       case 'afterFileEdit': {
@@ -310,6 +311,21 @@ export class CursorBridge {
     return { followup_message: text };
   }
 
+  /**
+   * A command Cursor left running in the background (a dev server, a watcher): its card
+   * runs until its process is gone. Cursor's hooks never say when it ends, but it runs
+   * on this computer.
+   */
+  private followShell(id: string, item: ToolItem, pid: number): void {
+    const started = Date.now();
+    const timer = setInterval(() => {
+      if (processAlive(pid) && Date.now() - started < BACKGROUND_MAX_MS) return;
+      clearInterval(timer);
+      this.conv(id).events?.upsert({ ...item, status: 'done' });
+    }, this.pollMs);
+    timer.unref();
+  }
+
   private followed(id: string): boolean {
     const s = this.sessionFor(id);
     return s?.hasSubscribers() === true;
@@ -349,6 +365,19 @@ export class CursorBridge {
   }
 }
 
+/** A background command nobody reports the end of is left as it is after this. */
+const BACKGROUND_MAX_MS = 12 * 60 * 60_000;
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // EPERM: it runs, as someone else.
+    return isRec(e) && e.code === 'EPERM';
+  }
+}
+
 const TOOL_NAMES: Record<string, string> = {
   Shell: 'Bash',
   run_terminal_cmd: 'Bash',
@@ -362,36 +391,83 @@ const TOOL_NAMES: Record<string, string> = {
   Glob: 'Glob',
   WebSearch: 'WebSearch',
   WebFetch: 'WebFetch',
+  Task: 'Task',
+  Agent: 'Task',
 };
 
-function toolItem(input: Rec, failed: boolean, now: number): ToolItem | undefined {
+/**
+ * What a tool returned. Cursor passes it on JSON-encoded: a command's
+ * `{"output": "…", "exitCode": 0}`, or `{"shell_id": 1, "pid": 2}` for one it left
+ * running in the background.
+ */
+function toolResult(raw: string | undefined): { output?: string; exitCode?: number; pid?: number } {
+  if (raw === undefined) return {};
+  let v: unknown;
+  try {
+    v = JSON.parse(raw);
+  } catch {
+    return { output: raw };
+  }
+  if (typeof v === 'string') return { output: v };
+  if (!isRec(v)) return { output: raw };
+  const exitCode = num(v.exitCode) ?? num(v.exit_code);
+  const pid = num(v.pid);
+  const output = str(v.output) ?? str(v.stdout) ?? str(v.result);
+  if (output === undefined && exitCode === undefined && pid === undefined) return { output: raw };
+  return {
+    ...(output !== undefined ? { output } : {}),
+    ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(pid !== undefined && str(v.output) === undefined ? { pid } : {}),
+  };
+}
+
+function toolItem(input: Rec, failed: boolean, now: number): { item: ToolItem; pid?: number } | undefined {
   const raw = str(input.tool_name);
   if (!raw) return undefined;
   const name = TOOL_NAMES[raw] ?? raw;
-  const args = isRec(input.tool_input) ? input.tool_input : {};
+  // File edits are shown from afterFileEdit, which carries the actual change.
+  if (name === 'Edit' || name === 'Write') return undefined;
+  const args = rec(input.tool_input);
   const command = str(args.command);
   const path = str(args.file_path) ?? str(args.path) ?? str(args.target_file);
-  const output = failed ? str(input.error_message) : str(input.tool_output);
+  const result = failed ? { output: str(input.error_message) } : toolResult(str(input.tool_output));
+  const pid = command !== undefined ? result.pid : undefined;
+  const background = pid !== undefined;
+  const { output, truncated } = truncateOutput(result.output ?? '');
+  const title =
+    command ??
+    path ??
+    str(args.description) ??
+    str(args.prompt) ??
+    str(args.query) ??
+    str(args.pattern) ??
+    raw;
   const item: ToolItem = {
     kind: 'tool',
     id: `cursor-tool:${str(input.tool_use_id) ?? now}`,
     ts: now,
     name,
-    title: command ?? path ?? str(args.query) ?? str(args.pattern) ?? raw,
-    status: failed ? 'error' : 'done',
+    title: oneLine(title),
+    status: background
+      ? 'running'
+      : failed || (result.exitCode !== undefined && result.exitCode !== 0)
+        ? 'error'
+        : 'done',
     input: args,
     ...(command
-      ? { detail: { type: 'command' as const, command, ...(str(input.cwd) ? { cwd: str(input.cwd) } : {}) } }
-      : {}),
-    ...(output
       ? {
-          output: output.length > 20_000 ? output.slice(0, 20_000) : output,
-          outputTruncated: output.length > 20_000,
+          detail: {
+            type: 'command' as const,
+            command,
+            ...(str(input.cwd) ? { cwd: str(input.cwd) } : {}),
+            ...(result.exitCode !== undefined ? { exitCode: result.exitCode } : {}),
+            ...(background ? { background: true } : {}),
+          },
         }
       : {}),
+    ...(output ? { output, ...(truncated ? { outputTruncated: true } : {}) } : {}),
   };
-  // File edits are shown from afterFileEdit, which carries the actual change.
-  return name === 'Edit' || name === 'Write' ? undefined : item;
+  return pid !== undefined ? { item, pid } : { item };
 }
 
 function fileEditItem(input: Rec, now: number, seq: number): ToolItem | undefined {
