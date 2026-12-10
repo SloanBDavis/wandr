@@ -232,6 +232,17 @@ struct ToolCard: View {
             Text("+\(added)").foregroundStyle(Theme.diffAddText).font(.caption.monospaced())
             Text("−\(removed)").foregroundStyle(Theme.diffDelText).font(.caption.monospaced())
           }
+          // A command that failed says so without being opened.
+          if case .command(_, _, let code?, _) = tool.detail, code != 0 {
+            Text("exit \(code)")
+              .font(.caption2.monospaced().weight(.medium))
+              .foregroundStyle(Theme.danger)
+              .padding(.horizontal, 6)
+              .padding(.vertical, 1)
+              .background(Theme.danger.opacity(0.12), in: .capsule)
+              .fixedSize()
+              .accessibilityIdentifier("tool-exit-code")
+          }
           ToolStatusIcon(status: tool.status)
           Image(systemName: "chevron.right")
             .font(.caption2.weight(.semibold))
@@ -294,17 +305,33 @@ struct ToolCard: View {
 
 // MARK: - Sub-agents
 
-/// What a sub-agent is doing now ("Running ls") and how many steps it took, from its nested items.
+/// What a sub-agent is doing now ("Running ls", "Thinking", "Writing") and how many steps
+/// (calls) it took, from its nested items: the latest of them that is at work says what it does.
 @MainActor
 func subagentProgress(_ chat: ChatState, _ id: String) -> (doing: String, steps: Int) {
   var steps = 0
   var doing = ""
   for k in chat.children[id] ?? [] {
-    guard case .tool(let t)? = chat.item(k) else { continue }
-    steps += 1
-    if t.status == .running { doing = "\(ToolCard.verb(t)) \(t.title)" }
+    guard let item = chat.item(k) else { continue }
+    if case .tool = item { steps += 1 }
+    let now = activityOf(item)
+    if !now.isEmpty { doing = now }
   }
   return (doing, steps)
+}
+
+/// What an item says its agent is doing right now; empty once it is done (the web app's activityOf).
+func activityOf(_ item: ChatItem) -> String {
+  switch item {
+  case .thinking(let t): return t.streaming ? "Thinking" : ""
+  case .text(let t): return t.streaming ? "Writing" : ""
+  case .tool(let t):
+    guard t.status == .running else { return "" }
+    if t.name == "Task" { return "Agent: \(t.title)" }
+    if t.name == "Todo" || t.name == "TodoWrite" { return "Planning" }
+    return "\(ToolCard.verb(t)) \(t.title)"
+  default: return ""
+  }
 }
 
 func stepsText(_ n: Int) -> String { "\(n) \(n == 1 ? "step" : "steps")" }
@@ -374,6 +401,8 @@ struct SubagentCard: View {
 }
 
 /// A sub-agent, full screen: its brief, every step and what it said, in order, and its report.
+/// While it works the view follows its latest step (unless scrolled up to read), and it can be
+/// stopped alone when its agent allows that.
 struct SubagentSheet: View {
   let toolId: String
   let chat: ChatState
@@ -387,7 +416,7 @@ struct SubagentSheet: View {
 
   var body: some View {
     NavigationStack {
-      ScrollView {
+      FollowingScroll(active: tool?.status == .running) {
         if let t = tool {
           let report = t.status == .running ? "" : (t.output ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
           VStack(alignment: .leading, spacing: 10) {
@@ -396,7 +425,7 @@ struct SubagentSheet: View {
               Text(subagentStatus(chat, t)).foregroundStyle(.secondary)
             }
             .font(.subheadline)
-            if let prompt = t.input?["prompt"]?.stringValue, !prompt.isEmpty {
+            if let prompt = t.input?["prompt"]?.stringValue ?? t.input?["task"]?.stringValue, !prompt.isEmpty {
               Text(prompt)
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -423,6 +452,9 @@ struct SubagentSheet: View {
         .navigationBarTitleDisplayMode(.inline)
       #endif
       .toolbar {
+        if let t = tool, t.canStop {
+          ToolbarItem(placement: .cancellationAction) { StopTaskButton(tool: t, sessionId: session.id) }
+        }
         ToolbarItem(placement: .confirmationAction) {
           Button("Done") { dismiss() }.accessibilityIdentifier("watch-close")
         }
@@ -438,7 +470,9 @@ struct SubagentSheet: View {
   }
 }
 
-/// A command running in the background, watched: what it printed so far, as it grows.
+/// A command running in the background, watched: what it printed so far, as it grows. The
+/// output takes the rest of the sheet and keeps its end in view (unless scrolled up to read);
+/// the command can be stopped alone when its agent allows that.
 struct CommandSheet: View {
   let toolId: String
   let chat: ChatState
@@ -452,18 +486,28 @@ struct CommandSheet: View {
 
   var body: some View {
     NavigationStack {
-      ScrollView {
+      Group {
         if let t = tool {
-          VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-              if t.status == .running { ProgressView().controlSize(.mini) }
-              Text(t.status == .running ? "Running in the background" : "Ended").foregroundStyle(.secondary)
+          if case .command(let command, let cwd, let exitCode, _) = t.detail {
+            VStack(alignment: .leading, spacing: 10) {
+              status(t)
+              CodeText("$ " + command, language: "bash")
+              if let cwd { Text(cwd).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1) }
+              OutputText(t.output ?? "", truncated: t.outputTruncated == true, follow: true)
+              if let exitCode, exitCode != 0 { Text("Exit code \(exitCode)").font(.caption).foregroundStyle(Theme.danger) }
             }
-            .font(.subheadline)
-            ToolDetailView(tool: t, sessionId: session.id)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding()
+          } else {
+            FollowingScroll {
+              VStack(alignment: .leading, spacing: 10) {
+                status(t)
+                ToolDetailView(tool: t, sessionId: session.id)
+              }
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .padding()
+            }
           }
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding()
         }
       }
       .navigationTitle("Command")
@@ -471,6 +515,9 @@ struct CommandSheet: View {
         .navigationBarTitleDisplayMode(.inline)
       #endif
       .toolbar {
+        if let t = tool, t.canStop {
+          ToolbarItem(placement: .cancellationAction) { StopTaskButton(tool: t, sessionId: session.id) }
+        }
         ToolbarItem(placement: .confirmationAction) {
           Button("Done") { dismiss() }.accessibilityIdentifier("watch-close")
         }
@@ -478,13 +525,65 @@ struct CommandSheet: View {
     }
     .axContainer("watch-sheet")
   }
+
+  private func status(_ t: ToolItem) -> some View {
+    HStack(spacing: 8) {
+      if t.status == .running { ProgressView().controlSize(.mini) }
+      Text(t.status == .running ? "Running in the background" : "Ended").foregroundStyle(.secondary)
+    }
+    .font(.subheadline)
+  }
 }
 
-extension ToolItem {
-  /// A command left running in the background (it outlives its turn).
-  var isBackgroundCommand: Bool {
-    if case .command(_, _, _, let background) = detail { return background == true }
-    return false
+/// Stops one running item alone (a sub-agent, a background command), for an agent that can.
+/// It says "Stopping" until the item ends; if the agent refuses, a toast says why.
+struct StopTaskButton: View {
+  @Environment(AppModel.self) private var model
+  let tool: ToolItem
+  let sessionId: String
+  @State private var stopping = false
+
+  var body: some View {
+    Button(stopping ? "Stopping" : "Stop", systemImage: "stop.fill", role: .destructive) {
+      stopping = true
+      Haptics.play(.deny)
+      Task {
+        do {
+          try await model.client.stopTask(sessionId, itemId: tool.id)
+        } catch {
+          model.show("\(error)", symbol: "exclamationmark.triangle")
+          stopping = false
+        }
+      }
+    }
+    .disabled(stopping)
+    .accessibilityLabel(tool.name == "Task" ? "Stop this agent" : "Stop this command")
+    .accessibilityIdentifier("watch-stop")
+  }
+}
+
+/// A scroll view that opens at its end and keeps it in view as its content grows while the
+/// reader is there; scrolled up to read, what they read stays put (as the transcript does).
+/// Not `active` (what it shows is finished): an ordinary scroll view, from the top.
+struct FollowingScroll<Content: View>: View {
+  let active: Bool
+  let content: Content
+  @State private var atEnd = true
+
+  init(active: Bool = true, @ViewBuilder content: () -> Content) {
+    self.active = active
+    self.content = content()
+  }
+
+  var body: some View {
+    ScrollView { content }
+      .defaultScrollAnchor(active ? .bottom : .top)
+      .defaultScrollAnchor(active && atEnd ? .bottom : .top, for: .sizeChanges)
+      .onScrollGeometryChange(for: Bool.self) { g in
+        g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 8
+      } action: { _, near in
+        atEnd = near
+      }
   }
 }
 
@@ -497,14 +596,8 @@ struct RunningStrip: View {
   /// the moment nothing runs.
   @Binding var watching: WatchTarget?
 
-  private var running: [ToolItem] {
-    chat.ids.compactMap { id in
-      if case .tool(let t)? = chat.item(id), t.status == .running, t.name == "Task" || t.isBackgroundCommand {
-        return t
-      }
-      return nil
-    }
-  }
+  /// Nested ones included (a sub-agent's own sub-agents and commands), as in the web app's strip.
+  private var running: [ToolItem] { chat.backgroundWork }
 
   var body: some View {
     let list = running
@@ -730,27 +823,86 @@ struct ToolDetailView: View {
   }
 }
 
+/// A command's (or a call's) output, as a terminal shows it: its colors and emphasis, other
+/// escape sequences dropped, a line a progress bar rewrote shown as it ended (Core's `Ansi`).
 struct OutputText: View {
   let text: String
   let truncated: Bool
-  init(_ text: String, truncated: Bool) {
+  /// Watched (a command's sheet): it takes the height it is given, wraps its lines and keeps
+  /// its end in view as it grows, unless scrolled up to read.
+  let follow: Bool
+  init(_ text: String, truncated: Bool, follow: Bool = false) {
     self.text = text
     self.truncated = truncated
+    self.follow = follow
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 4) {
-      ScrollView([.horizontal, .vertical]) {
-        Text(text)
-          .font(.caption.monospaced())
-          .textSelection(.enabled)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(8)
+      if follow {
+        FollowingScroll {
+          if text.isEmpty {
+            Text("No output yet").font(.caption).foregroundStyle(.secondary).padding(8)
+          } else {
+            output
+          }
+        }
+        .frame(maxHeight: .infinity)
+        .background(.fill.tertiary, in: .rect(cornerRadius: 8))
+        .accessibilityIdentifier("tool-output")
+      } else {
+        ScrollView([.horizontal, .vertical]) { output }
+          .frame(maxHeight: 260)
+          .fixedSize(horizontal: false, vertical: true)
+          .background(.fill.tertiary, in: .rect(cornerRadius: 8))
       }
-      .frame(maxHeight: 260)
-      .fixedSize(horizontal: false, vertical: true)
-      .background(.fill.tertiary, in: .rect(cornerRadius: 8))
       if truncated { Text("Output truncated").font(.caption2).foregroundStyle(.secondary) }
+    }
+  }
+
+  private var output: some View {
+    Text(Self.styled(text))
+      .font(.caption.monospaced())
+      .textSelection(.enabled)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(8)
+  }
+
+  /// The runs as an attributed string in the terminal's palette (the 16 colors follow light and dark).
+  static func styled(_ text: String) -> AttributedString {
+    let runs = Ansi.runs(text)
+    if runs.allSatisfy({ $0.style == .plain }) { return AttributedString(runs.map(\.text).joined()) }
+    var out = AttributedString()
+    for r in runs {
+      var part = AttributedString(r.text)
+      let st = r.style
+      var fg = st.foreground.map(color)
+      var bg = st.background.map(color)
+      if st.inverse {
+        let back = fg ?? Color.primary
+        fg = bg ?? Color(light: TerminalPalette.light.background, dark: TerminalPalette.dark.background)
+        bg = back
+      }
+      if st.dim { fg = (fg ?? Color.primary).opacity(0.6) }
+      if let fg { part.foregroundColor = fg }
+      if let bg { part.backgroundColor = bg }
+      var intent: InlinePresentationIntent = []
+      if st.bold { intent.insert(.stronglyEmphasized) }
+      if st.italic { intent.insert(.emphasized) }
+      if !intent.isEmpty { part.inlinePresentationIntent = intent }
+      if st.underline { part.underlineStyle = Text.LineStyle(pattern: .solid) }
+      if st.strikethrough { part.strikethroughStyle = Text.LineStyle(pattern: .solid) }
+      out.append(part)
+    }
+    return out
+  }
+
+  static func color(_ c: Ansi.Color) -> Color {
+    switch c {
+    case .palette(let n) where n < 16:
+      Color(light: TerminalPalette.light.ansi[n], dark: TerminalPalette.dark.ansi[n])
+    case .palette(let n): Color(hex: Ansi.rgb(palette: n))
+    case .rgb(let r, let g, let b): Color(red: Double(r) / 255, green: Double(g) / 255, blue: Double(b) / 255)
     }
   }
 }

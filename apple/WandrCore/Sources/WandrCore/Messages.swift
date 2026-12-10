@@ -107,6 +107,8 @@ public enum RpcRequest: Sendable, Hashable {
   case sessionCommands(sessionId: String)
   /// `key` makes a retry safe: a second send with the same key is answered with the first one's item and sends nothing.
   case chatSend(sessionId: String, text: String, attachments: [Attachment]?, key: String)
+  /// Stop one running item that is `stoppable` (a sub-agent, a background command), nothing else.
+  case chatStopTask(sessionId: String, itemId: String)
   case cursorConnect
   case cursorDisconnect
 
@@ -120,6 +122,7 @@ public enum RpcRequest: Sendable, Hashable {
     case .sessionArchive: "session.archive"
     case .sessionCommands: "session.commands"
     case .chatSend: "chat.send"
+    case .chatStopTask: "chat.stopTask"
     case .cursorConnect: "cursor.connect"
     case .cursorDisconnect: "cursor.disconnect"
     }
@@ -181,6 +184,9 @@ public enum ClientMessage: Sendable, Hashable, Encodable {
         try c.encode(text, forKey: .text)
         if let attachments, !attachments.isEmpty { try c.encode(attachments, forKey: .attachments) }
         try c.encode(key, forKey: .key)
+      case .chatStopTask(let s, let itemId):
+        try c.encode(s, forKey: .sessionId)
+        try c.encode(itemId, forKey: .itemId)
       case .cursorConnect, .cursorDisconnect: break
       }
     case .sub(let s, let afterSeq):

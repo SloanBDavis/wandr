@@ -152,6 +152,11 @@ public struct AgentInfo: Codable, Hashable, Sendable, Identifiable {
   public var source: String?
   public var setupHint: String?
   public var commands: [SlashCommand]?
+  /// Stopping its turn (`chat.interrupt`) also stops the sub-agents and commands it runs in
+  /// the background, and it cannot stop the turn alone: the app says so before such a Stop.
+  public var stopsBackground: Bool?
+  /// A message sent while it works goes out once its current step is done, not when the turn ends.
+  public var stepMessages: Bool?
 }
 
 /// Tokens in the model's context and the size of its window (`SessionInfo.context`).
@@ -190,6 +195,15 @@ public struct SessionInfo: Codable, Hashable, Sendable, Identifiable {
   public var parentId: String?
   /// Messages sent while the agent could not take one, oldest first; nil when there are none.
   public var queued: [QueuedMessage]?
+  /// The daemon says `queued` waits for the user (a turn was stopped or failed) rather than for
+  /// the agent. nil from daemons that do not say: then it is inferred from `status`.
+  public var queueHeld: Bool?
+
+  /// Messages wait and nothing runs: they stay until the user sends them (or takes them back).
+  public var isQueueHeld: Bool {
+    guard queued?.isEmpty == false else { return false }
+    return queueHeld ?? (status != .running && status != .waiting)
+  }
 
   public var isArchived: Bool { archived == true }
   public var isUnread: Bool { unread == true }
@@ -439,6 +453,12 @@ public struct ToolItem: Codable, Hashable, Sendable {
   public var outputTruncated: Bool?
   public var images: [ImageRef]?
   public var parentId: String?
+  /// While running: this one item (a sub-agent, a command left in the background) can be
+  /// stopped alone with `chat.stopTask`, leaving the rest of the chat's work running.
+  public var stoppable: Bool?
+
+  /// Running, and the agent can stop it alone.
+  public var canStop: Bool { status == .running && stoppable == true }
 }
 
 public struct PermissionDecision: OpenEnum {
