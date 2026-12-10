@@ -127,7 +127,7 @@ Everything a mod adds through it goes away when the mod stops.
 
 | Property        | What                                                                                                                                                 |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wandr.api`     | The API version given to the mod, e.g. `"1.1.0"`.                                                                                                    |
+| `wandr.api`     | The API version given to the mod, e.g. `"1.2.0"`.                                                                                                    |
 | `wandr.version` | wandr's version, for messages. Decide what to use by `api`, not by this.                                                                             |
 | `wandr.mod`     | `{ id, dir }`: the mod's id and the folder it is installed in.                                                                                       |
 | `wandr.dataDir` | A folder for the mod's own files: `~/.wandr/mod-data/<id>/`. Kept when wandr or the mod updates, and when the mod is removed (`--purge` deletes it). |
@@ -176,6 +176,8 @@ wandr.on('turnEnd', ({ chatId, agent, cwd, outcome, error, reply, durationMs }) 
 ```
 
 `turnStart`: a message goes to a chat's agent (`text` is what the agent gets). `turnEnd`: the turn ended, `outcome` is `completed`, `interrupted` or `error`; `reply` is the agent's last message in it. Hooks are not awaited: they cannot hold a turn up. They are plain data: changing them changes nothing.
+
+API 1.2: what commands, approvals and hooks get also says the chat's `status` (`idle`, `running`, `waiting`, `exited`, `error`) as of the call, and its `model` when the agent has said it.
 
 ### Tools for agents
 
@@ -232,18 +234,59 @@ wandr.harness({
 
 `start` runs for each chat when its first message is sent (and after wandr restarts, with the `resumeId` it reported). One `send` is one turn; the next message comes after it. `emit` tells the chat what happens:
 
-| `emit.`                                                  | Shows                                                                                                                                                                             |
-| -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `text(chunk)`                                            | The reply, streaming.                                                                                                                                                             |
-| `thinking(chunk)`                                        | Its reasoning, streaming.                                                                                                                                                         |
-| `tool({ name, title, input })`                           | A tool call. Returns a handle: `update({ output, title })`, `finish({ status, output })`. `Bash` with `input.command`, and `Read`/`Write`/`Edit` with `input.path`, show as such. |
-| `permission({ tool, title, input })`                     | An approval (mods' policies first). Resolves `'allow'` or `'deny'`.                                                                                                               |
-| `question([{ question, options, header, multiSelect }])` | A question card. Resolves with the answers by question text, or `undefined` if the turn was stopped.                                                                              |
-| `sessionId(id)`                                          | Its id for this conversation, given back as `resumeId`.                                                                                                                           |
-| `error(message)`                                         | An error in the chat; the turn goes on.                                                                                                                                           |
-| `done(error?)`                                           | Ends the turn now.                                                                                                                                                                |
+| `emit.`                                                  | Shows                                                                                                                                                                                         |
+| -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `text(chunk)`                                            | The reply, streaming.                                                                                                                                                                         |
+| `thinking(chunk)`                                        | Its reasoning, streaming.                                                                                                                                                                     |
+| `tool({ name, title, input })`                           | A tool call. Returns a handle: `update({ output, title })`, `finish({ status, output })`. `Bash` with `input.command`, and `Read`/`Write`/`Edit` with `input.path`, show as such.             |
+| `subagent({ title, prompt })`                            | API 1.2. A sub-agent's card. Its handle has an `emit` of its own (`text`, `thinking`, `tool`, `subagent`) for what it does inside; `finish({ output })` gives its report.                     |
+| `permission({ tool, title, input, detail })`             | An approval (mods' policies first). Resolves `'allow'` or `'deny'`.                                                                                                                           |
+| `question([{ question, options, header, multiSelect }])` | A question card. Resolves with the answers by question text, or `undefined` if the turn was stopped.                                                                                          |
+| `sessionId(id)`                                          | Its id for this conversation, given back as `resumeId`.                                                                                                                                       |
+| `meta({ model, models, title, context, commands, … })`   | API 1.2. What is in effect changed: the model or the models to choose from, the chat's title, how full the context is (`{ tokens, window }`), its own slash commands, and the controls below. |
+| `error(message)`                                         | An error in the chat; the turn goes on.                                                                                                                                                       |
+| `done(error?)`                                           | Ends the turn now. API 1.2: or `done({ error, inputTokens, outputTokens, costUsd, contextTokens, contextWindow })`, to say what the turn used.                                                |
 
 wandr keeps the transcript: a resumed conversation need not be replayed. When a harness throws or hangs, only its own chats are affected.
+
+A turn's tool calls are closed with it: one still running when the turn ends is shown done if the turn completed, and failed if it was stopped or failed (wandr does not wait for a harness that forgets `finish`). A command left running in the background (`detail: { type: 'command', background: true }`) stays open until it is finished. A long `output` keeps its start and its end.
+
+#### API 1.2: more of what an agent does
+
+Ask for `"api": "^1.2"` to use these. Each is optional: a harness written for 1.0 or 1.1 runs as before.
+
+**Tool details.** `emit.tool({ name, title, input, detail, images, stop })` says what a call does, so the app shows it as it shows the same thing from Claude Code. `detail` is one of:
+
+| `detail.type` | Fields                                                   | Shown as                                         |
+| ------------- | -------------------------------------------------------- | ------------------------------------------------ |
+| `command`     | `command`, `cwd`, `exitCode`, `background`               | A shell command and its output.                  |
+| `diff`        | `path`, and `patch` (a unified diff) or `before`/`after` | An edit: its diff, with lines added and removed. |
+| `file`        | `path`, `content`                                        | A file read or written.                          |
+| `todos`       | `todos: [{ text, status }]`                              | A to-do list.                                    |
+| `search`      | `query`, `path`                                          | A search.                                        |
+| `url`         | `url`                                                    | A page fetched.                                  |
+| `document`    | `path`, `title`, `summary`, `text`, `requestFeedback`    | A document card.                                 |
+
+`images` are `{ data }` (base64 or bytes) or `{ path }` (a file on the computer). The handle's `update` and `finish` take `detail` and `images` too, and `finish` takes a command's `exitCode` (one other than 0 marks the call failed, unless `status` says otherwise). With `stop`, the app offers Stop on the call while it runs: it stops that call alone (a sub-agent, a background command), and the turn goes on.
+
+**Messages during a turn.** With `steer(text, attachments)` on the session, a message sent while a turn runs goes to the harness at once: the turn so far ends there, and what the harness does next belongs to the new message, until `send`'s promise settles. Without `steer`, the message waits for the turn to end.
+
+**What a turn used.** `send` may resolve with `{ inputTokens, outputTokens, costUsd, contextTokens, contextWindow }`, shown with the turn's end (`error` in it fails the turn).
+
+**Controls.** The chat's pickers, each with a setter on the session that is called when the user changes it, and the value picked given to `start`:
+
+| On the harness or model                                                       | Session setter            | In `start`       |
+| ----------------------------------------------------------------------------- | ------------------------- | ---------------- |
+| `permissionModes: ['default', 'plan', …]` (the first is a new chat's)         | `setPermissionMode(mode)` | `permissionMode` |
+| `efforts: [{ id, name }]` (on the harness, or per model with `defaultEffort`) | `setEffort(id)`           | `effort`         |
+| a model's `contextSizes: [200000, 1000000]` and `defaultContextSize`          | `setContextSize(tokens)`  | `contextSize`    |
+| a model's `fast: true`                                                        | `setFast(on)`             | `fast`           |
+
+When the harness changes one itself, it says so with `emit.meta({ permissionMode, effort, contextSize, fast })`.
+
+**Processes.** `pids()` returns the processes the session runs now: numbers for commands and shells, `{ pid, agent: true }` for an agent program. What they start counts as the chat's, so a dev server one of them starts is offered as the chat's preview.
+
+**Past conversations and side chats.** `history(limit)` on the harness lists its conversations on this computer (`{ resumeId, title, cwd, updatedAt, messageCount }`, newest first) in "All chats", where opening one continues it with `resumeId`. With `fork: true`, a side chat starts with `forkFrom`: the id of the conversation to continue as it is now, leaving it unchanged; report the new conversation's id with `emit.sessionId`.
 
 ## Web code
 
@@ -276,13 +319,13 @@ export function activate(wandr: WandrWeb) {
 - `activate` may be `async`; the app waits up to 10 seconds. It runs again on each device when the mod is switched on or its code changes, and its cleanup runs when the mod is switched off, removed or changed. None of this reloads the page.
 - **The native iPhone app does not run web code.** It is not the web app: it has a mod's agents and commands, but none of its places, panes or tool views. On an iPhone, open wandr in Safari, or as the web app added to the Home Screen, to see them.
 
-A mod's web file needs API 1.1: write `"api": "^1.1"`.
+A mod's web file needs API 1.1: write `"api": "^1.1"` (`"^1.2"` for what API 1.2 adds below).
 
 ### The `wandr` object in the app
 
 | Property                                                    | What                                                                                                                                                  |
 | ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `api`, `version`                                            | The API version given to the mod (`"1.1.0"`), and wandr's version, for messages.                                                                      |
+| `api`, `version`                                            | The API version given to the mod (`"1.2.0"`), and wandr's version, for messages.                                                                      |
 | `mod`                                                       | `{ id, name }`.                                                                                                                                       |
 | `device`                                                    | `type`: `"phone"` (one column) or `"desktop"` (chats beside the sidebar), as laid out now; `computer`: true on the computer itself, false on a phone. |
 | `log`                                                       | `info`, `warn`, `error`: to the browser's console, marked with the mod's id.                                                                          |
@@ -298,14 +341,15 @@ None of these need `this`: `const { ui, useState, call } = wandr` works.
 
 `ui` has the app's components, so what a mod draws looks like the rest of wandr in both themes:
 
-| Component                                                           | What                                                                                                    |
-| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `Button`                                                            | `variant`: `primary`, `secondary` (default), `plain`, `danger`; `size`, `icon`, `block`.                |
-| `HeaderButton`                                                      | A round glass button with an icon and a `label`, for `chat.actions`.                                    |
-| `Chip`                                                              | A chip with a `label` and an `icon`, for `composer.chips`; `on` shows it switched on.                   |
-| `Section`, `Row`, `SwitchRow`                                       | Grouped rows as in Settings: a `title`, a `footnote`; rows with `icon`, `subtitle`, `value`, `onClick`. |
-| `Icon`, `Glyph`, `Spinner`, `Empty`                                 | An icon, a tile like the sidebar's, the activity indicator, a centered message.                         |
-| `sheet(Component, { title })`, `confirm({…})`, `toast(text, icon?)` | A sheet from the bottom, a confirmation, a short message at the top.                                    |
+| Component                                                           | What                                                                                                                                                                                                                         |
+| ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Button`                                                            | `variant`: `primary`, `secondary` (default), `plain`, `danger`; `size`, `icon`, `block`.                                                                                                                                     |
+| `HeaderButton`                                                      | A round glass button with an icon and a `label`, for `chat.actions`.                                                                                                                                                         |
+| `Chip`                                                              | A chip with a `label` and an `icon`, for `composer.chips`; `on` shows it switched on.                                                                                                                                        |
+| `Section`, `Row`, `SwitchRow`                                       | Grouped rows as in Settings: a `title`, a `footnote`; rows with `icon`, `subtitle`, `value`, `onClick`.                                                                                                                      |
+| `Icon`, `Glyph`, `Spinner`, `Empty`                                 | An icon, a tile like the sidebar's, the activity indicator, a centered message.                                                                                                                                              |
+| `sheet(Component, { title })`, `confirm({…})`, `toast(text, icon?)` | A sheet from the bottom, a confirmation, a short message at the top.                                                                                                                                                         |
+| `Code`, `Diff`, `Output`, `Markdown`, `Images`                      | API 1.2. As the chat shows them: highlighted `code` (with a `language`), a unified diff (`patch`), a command's output with its ANSI colors (`text`), Markdown (`text`), and a tool call's `images`. Loaded when first drawn. |
 
 Icons are named: `bolt`, `doc`, `flask`, `globe`, `puzzle`, … (the `IconName` type lists them all).
 
@@ -323,12 +367,14 @@ wandr.slot('settings.section', () => <wandr.ui.Row icon="bolt" title="Pings" val
 
 | Place              | Where it appears                                                                                                                               | Props                                                                       |
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| `chat.actions`     | The header of every chat, before the app's own buttons. Draw `ui.HeaderButton`s.                                                               | `chat`: `{ chatId, agent, cwd, title }`                                     |
+| `chat.actions`     | The header of every chat, before the app's own buttons. Draw `ui.HeaderButton`s.                                                               | `chat`: `{ chatId, agent, cwd, title, status, model }`                      |
 | `composer.chips`   | The row of chips under the message box, after the app's own. Draw `ui.Chip`s.                                                                  | `chat` (absent in a new chat), `insert(text)`: adds text to the message box |
 | `settings.section` | Settings (This computer), after Mods: a section of its own, titled with `options.title` or the mod's name. Draw `ui.Row`s and `ui.SwitchRow`s. | none                                                                        |
 | `sidebar.footer`   | The foot of the sidebar, under the chats (hidden while searching). Draw a `ui.Row` or a `ui.Button`.                                           | none                                                                        |
 
 Several mods can fill the same place: in the order of their ids.
+
+API 1.2: `chat` has the chat's `status` (`idle`, `running`, `waiting`, `exited`, `error`) and its `model`, kept up to date: the place is drawn again when they change.
 
 ### Panes
 
@@ -354,6 +400,23 @@ wandr.renderTool('mcp__weather__forecast', ({ input, output, status }) => (
 ```
 
 Draws every call of a tool, by its name (`Bash`, `Edit`, or an MCP tool's full name), in place of the app's row, in every chat. The component gets `name`, `title`, `input`, `output` (text, cut short when long), `status` (`running`, `done`, `error`, `denied`) and `chatId`. Calls in a row that are all drawn by mods show without the app's card around them: each view draws its own.
+
+API 1.2 adds:
+
+- `id`, and `outputTruncated`: `output` was cut short (its start and end are kept).
+- `detail`: what the call does, as the agent described it (a command, a diff with its counts, a file, a to-do list, a search, a URL, a document): see [tool details](#api-12-more-of-what-an-agent-does).
+- `parentId`: the sub-agent (a `Task` call) it was made by.
+- `images`: draw them with `ui.Images`, or load one with `await image.url(width)`.
+- `background`: a command left running, which may outlive its turn; `stoppable` and `stop()`: stops this call alone while it runs (the turn goes on).
+
+```tsx
+wandr.renderTool('Serve', (tool) => (
+  <>
+    <wandr.ui.Output text={tool.output ?? ''} truncated={tool.outputTruncated} />
+    {tool.stoppable && <wandr.ui.Button onClick={() => void tool.stop()}>Stop</wandr.ui.Button>}
+  </>
+));
+```
 
 ### Calling the computer
 
@@ -415,7 +478,7 @@ Other rules work, but the app's class names are not part of the API: they may ch
 
 ## Compatibility
 
-The mod API has its own version, separate from wandr's: this wandr gives API **1.1.0**. A mod says which versions it works with in `api`, a semver range: `^1` for what API 1.0 has, `^1.1` for a mod with web code or `wandr.rpc`.
+The mod API has its own version, separate from wandr's: this wandr gives API **1.2.0**. A mod says which versions it works with in `api`, a semver range: `^1` for what API 1.0 has, `^1.1` for a mod with web code or `wandr.rpc`, `^1.2` for what [API 1.2](#api-12-more-of-what-an-agent-does) adds (sub-agents, tool details, the chat's controls, messages during a turn, and more in the app).
 
 - Within a major version (1.x), the API only grows: new functions and new optional fields. A mod written for 1.0 runs on every wandr that has API 1.
 - A breaking change means API 2. wandr then gives API 1 alongside it to the mods that ask for it; stopping that is announced in the release notes at least one release ahead.
