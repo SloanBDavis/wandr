@@ -1,6 +1,6 @@
 import type { JSX, TargetedMouseEvent } from 'preact';
 import { effect, signal, useSignal, useSignalEffect } from '@preact/signals';
-import { useEffect, useRef } from 'preact/hooks';
+import { useContext, useEffect, useRef } from 'preact/hooks';
 import { Terminal, type ITheme } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -9,13 +9,14 @@ import '../styles/terminal.css';
 import { archiveSession, deleteSession, renameSession } from '../lib/actions';
 import { client } from '../lib/client';
 import { awayLabel } from '../lib/connection';
+import { isFocusedPane } from '../lib/nav';
 import { conn, host, sessionById } from '../lib/state';
 import { load, save, settings, updateSettings } from '../lib/storage';
 import { resolvedTheme } from '../lib/theme';
 import { keyboardOpen } from '../lib/viewport';
 import { haptic, isIOS, tildify } from '../lib/util';
 import { TopBar } from '../ui/chrome';
-import { usePaneButtons, wide as wideScreen } from '../ui/drawer';
+import { PaneContext, usePaneButtons, wide as wideScreen } from '../ui/drawer';
 import { GlassButton, GlassSurface } from '../ui/glass';
 import { Icon } from '../ui/icons';
 import { openMenu, toast } from '../ui/overlay';
@@ -295,9 +296,13 @@ export default function TerminalScreen({
     }
   });
 
+  // The focused tile's terminal takes the keyboard. Only while its tile still is the focused
+  // one: this runs after paint, and a key pressed before then (⌥⌘\, ⌥⌘←) may have moved
+  // the focus to another tile, which focus put here would take back.
+  const paneKey = useContext(PaneContext);
   useEffect(() => {
-    if (top) termRef.current?.focus();
-  }, [top]);
+    if (top && isFocusedPane(paneKey)) termRef.current?.focus();
+  }, [top, paneKey]);
 
   if (!s) return null;
   const link = conn.value.status;
