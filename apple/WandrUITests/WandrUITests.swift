@@ -432,27 +432,11 @@ final class WandrUITests: XCTestCase {
       again.click()
       again.typeText("hello there")
       inPage("Send").click()
-      // The ring sits in the composer's bar; where exactly depends on the layout, so it is
-      // found by what it shows (its percentage) rather than by an offset from the send button.
+      // The ring is drawn under the send button's right half, in the composer's bar. (Found by
+      // place: the accessibility frame WebKit gives the ring's button is much wider than it is.)
       XCTAssertTrue(pageSays("21%", within: 30), "no context ring after a turn")
-      let pct = app.webViews.descendants(matching: .any)
-        .matching(
-          NSPredicate(
-            format: "value == %@ OR label == %@ OR title BEGINSWITH %@", "21%", "21%", "Context:")
-        ).firstMatch
-      let found = pct.waitForExistence(timeout: 5)
-      if !found {
-        for line in app.webViews.firstMatch.debugDescription.split(separator: "\n")
-        where line.contains("21%") || line.contains("Context") {
-          print("PCDIAG \(line)")
-        }
-      }
-      XCTAssertTrue(found, "the context ring's percentage is not in the page")
-      // A point fixed to the window: pointing at the ring hides the percentage it was found by.
-      let window = app.windows.firstMatch
-      let origin = window.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
-      let onRing = origin.withOffset(
-        CGVector(dx: pct.frame.midX - window.frame.minX, dy: pct.frame.midY - window.frame.minY))
+      let onRing = inPage("Send").coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        .withOffset(CGVector(dx: -16, dy: 31))
       onRing.hover()
       let hovered = pageSays("42k / 200k", within: 5)
       shot("06-shell-context-hover")
