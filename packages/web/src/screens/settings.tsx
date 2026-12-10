@@ -29,6 +29,7 @@ import { GlassButton } from '../ui/glass';
 import { Glyph, agentGlyph } from '../ui/glyph';
 import { Icon, Spinner } from '../ui/icons';
 import { alertDialog, toast } from '../ui/overlay';
+import { CheckpointsSection } from './settings-checkpoints';
 import { ModsSection } from './settings-mods';
 import { ModSlot } from '../ui/mod-ui';
 
@@ -560,6 +561,7 @@ export default function ComputerSheet({ close }: { close: () => void }): JSX.Ele
         )}
 
         {h?.cursor?.installed && <CursorSection connected={h.cursor.connected} />}
+        {h?.settings && !demo && <CheckpointsSection on={h.settings.checkpoints} />}
         <MachinesSection />
         {!demo && <ModsSection />}
         {!demo && <ModSlot slot="settings.section" props={{}} sections />}

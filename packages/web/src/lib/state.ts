@@ -221,9 +221,32 @@ export function applySessions(list: SessionInfo[]): void {
     if (list.some((x) => x.id === id) || now - s.createdAt > 15_000) justCreated.delete(id);
     else extra.push(s);
   }
-  // A message that joined a queue is with the host (see settlePending).
-  const before = new Set(sessions.peek().flatMap((s) => (s.queued ?? []).map((m) => m.id)));
+  const before = queuedIds();
   sessions.value = extra.length ? [...extra, ...list] : list;
+  settleQueued(before, list);
+}
+
+/**
+ * What changed in the daemon's list since the last (`sessions.update`): sessions new or
+ * changed, whole, and the ids of those that are gone. Newest activity first, as the daemon sorts it.
+ */
+export function applySessionUpdate(upsert: SessionInfo[], remove: string[]): void {
+  const changed = new Map(upsert.map((s) => [s.id, s]));
+  const gone = new Set(remove);
+  for (const id of [...changed.keys(), ...gone]) justCreated.delete(id);
+  const before = queuedIds();
+  const kept = sessions.peek().filter((s) => !changed.has(s.id) && !gone.has(s.id));
+  sessions.value = [...upsert, ...kept].toSorted((a, b) => b.updatedAt - a.updatedAt);
+  settleQueued(before, upsert);
+}
+
+/** The ids of the messages queued in the sessions as they are now. */
+function queuedIds(): Set<string> {
+  return new Set(sessions.peek().flatMap((s) => (s.queued ?? []).map((m) => m.id)));
+}
+
+/** A message that joined a queue is with the host (see settlePending). */
+function settleQueued(before: Set<string>, list: SessionInfo[]): void {
   for (const s of list) {
     const c = chats.get(s.id);
     if (c) for (const m of s.queued ?? []) if (!before.has(m.id)) settlePending(c, m);
@@ -235,11 +258,13 @@ export function sessionById(id: string): SessionInfo | undefined {
 }
 
 /**
- * Messages wait and nothing runs: a turn was stopped or failed (or the computer
+ * Messages wait for the user: a turn was stopped or failed (or the computer
  * restarted), and they stay until the user sends them.
  */
 export function queueHeld(s: SessionInfo): boolean {
-  return (s.queued?.length ?? 0) > 0 && s.status !== 'running' && s.status !== 'waiting';
+  if ((s.queued?.length ?? 0) === 0) return false;
+  // Older daemons do not say: theirs waited whenever no turn ran.
+  return s.queueHeld ?? (s.status !== 'running' && s.status !== 'waiting');
 }
 
 /** Local view of a message taken out of the queue, until the daemon's session list agrees. */

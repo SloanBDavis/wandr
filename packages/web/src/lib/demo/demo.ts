@@ -697,6 +697,9 @@ export class DemoTransport implements Transport {
         return;
       }
       // The demo computer has Cursor; connecting only flips the flag.
+      case 'settings.set':
+        this.ok(msg.id, { checkpoints: msg.settings.checkpoints ?? true });
+        return;
       case 'cursor.connect':
       case 'cursor.disconnect':
         this.ok(msg.id, { installed: true, connected: msg.t === 'cursor.connect' });
@@ -883,6 +886,7 @@ export class DemoTransport implements Transport {
         return;
       }
       case 'term.resize':
+      case 'term.clear':
         return;
       case 'push.subscribe':
       case 'push.unsubscribe':

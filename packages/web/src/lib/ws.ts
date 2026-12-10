@@ -126,7 +126,15 @@ export class WsTransport implements Transport {
     }
     this.ws = ws;
     ws.addEventListener('open', () => {
-      ws.send(JSON.stringify({ t: 'hello', v: PROTOCOL_VERSION, token: this.token } satisfies ClientMessage));
+      ws.send(
+        JSON.stringify({
+          t: 'hello',
+          v: PROTOCOL_VERSION,
+          token: this.token,
+          // After the first list, only what changed in it (client.ts).
+          sessionUpdates: true,
+        } satisfies ClientMessage),
+      );
       this.lastSeen = Date.now();
     });
     ws.addEventListener('message', (ev: MessageEvent<unknown>) => {
