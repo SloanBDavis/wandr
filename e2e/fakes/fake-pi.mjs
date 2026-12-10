@@ -245,7 +245,26 @@ function die(stderr, code) {
   return new Promise(() => {});
 }
 
+/** The MCP servers the extensions given with `-e` register (as pi.registerMcpServer). */
+async function mcpServers() {
+  const names = [];
+  const api = { registerMcpServer: (name) => names.push(name) };
+  for (const [i, a] of argv.entries()) {
+    if (a !== '-e' && a !== '--extension') continue;
+    const mod = await import(argv[i + 1]);
+    await mod.default(api);
+  }
+  return names;
+}
+
 const SCENARIOS = [
+  [
+    /list your mcp servers/i,
+    async () => {
+      const names = await mcpServers();
+      await assistant([{ type: 'text', text: `MCP servers: ${names.join(', ') || 'none'}.` }]);
+    },
+  ],
   [
     // An error of pi's own (a settings file it cannot parse), on a Node that is new enough.
     /crash/i,

@@ -213,6 +213,8 @@ function onMessage(msg) {
         sandbox: p.sandbox ?? 'workspace-write',
         file: path.join(dir, `rollout-${stamp}-${id}.jsonl`),
         turns: [],
+        subTurns: new Map(),
+        config: p.config ?? {},
         prompts: [],
         createdAt: nowS(),
         preview: '',
@@ -230,6 +232,10 @@ function onMessage(msg) {
         .map((l) => JSON.parse(l));
       const meta = lines.find((l) => l.type === 'session_meta')?.payload ?? {};
       const turns = lines.filter((l) => l.type === 'wandr_fake_turn').map((l) => l.payload);
+      // The turns of its sub-agents' threads (kept in their own rollouts by the real app-server).
+      const subTurns = new Map();
+      for (const l of lines.filter((x) => x.type === 'wandr_fake_subturn'))
+        subTurns.set(l.payload.threadId, [...(subTurns.get(l.payload.threadId) ?? []), l.payload.turn]);
       const firstUser = turns[0]?.items?.find((i) => i.type === 'userMessage')?.content?.[0]?.text ?? '';
       thread = {
         id: p.threadId,
@@ -240,6 +246,8 @@ function onMessage(msg) {
         sandbox: p.sandbox ?? 'workspace-write',
         file,
         turns,
+        subTurns,
+        config: p.config ?? {},
         // What the user said, also in a turn that never ended (for `what came before`).
         prompts: lines
           .filter((l) => l.type === 'response_item' && l.payload?.role === 'user')
@@ -256,8 +264,9 @@ function onMessage(msg) {
       return notify('thread/status/changed', { threadId: thread.id, status: { type: 'idle' } });
     }
     case 'thread/turns/list': {
-      if (!thread || thread.id !== p.threadId) return rpcError(msg.id, 'thread not loaded');
-      const list = p.sortDirection === 'desc' ? thread.turns.toReversed() : thread.turns;
+      const own = thread?.id === p.threadId ? thread.turns : thread?.subTurns.get(p.threadId);
+      if (own === undefined) return rpcError(msg.id, 'thread not loaded');
+      const list = p.sortDirection === 'desc' ? own.toReversed() : own;
       const limit = p.limit ?? 50;
       const from = p.cursor ? Number(p.cursor) : 0;
       const next = from + limit < list.length ? String(from + limit) : null;
@@ -543,6 +552,48 @@ scenario(/close (?:your )?input/i, async (c) => {
   closeInputAfterTurn = true;
 });
 
+// Names the MCP servers it was given (thread/start's config overrides).
+scenario(/list your mcp servers/i, async (c) => {
+  const names = Object.keys(thread.config ?? {})
+    .filter((k) => k.startsWith('mcp_servers.'))
+    .map((k) => k.slice('mcp_servers.'.length));
+  await c.message(`MCP servers: ${names.join(', ') || 'none'}.`);
+});
+
+// Says how full the context is early in the turn, then works on for a while.
+scenario(/report usage as you go/i, async (c) => {
+  c.usage(64000, 200);
+  await c.message('Still working on it, one word at a time, for a little while longer.', 150);
+});
+
+// A command whose output is far longer than a card keeps, streamed in large pieces; its
+// completed item carries no aggregated output.
+scenario(/print a huge log/i, async (c, turn) => {
+  const id = `call_${randomUUID()}`;
+  const item = {
+    type: 'commandExecution',
+    id,
+    command: "/bin/bash -lc 'cat build.log'",
+    cwd: thread.cwd,
+    status: 'inProgress',
+    aggregatedOutput: null,
+    exitCode: null,
+  };
+  c.started(item);
+  for (let n = 0; n < 10; n++) {
+    const lines = Array.from({ length: 50 }, (_, i) => `line ${n * 50 + i + 1} ${'x'.repeat(90)}\n`).join('');
+    notify('item/commandExecution/outputDelta', {
+      threadId: thread.id,
+      turnId: turn.id,
+      itemId: id,
+      delta: lines,
+    });
+    await sleep(30);
+  }
+  c.completed({ ...item, status: 'completed', exitCode: 0, durationMs: 300 });
+  await c.message('That was a long log.');
+});
+
 // An approval request that arrives after the turn completed.
 let lateAskAfterTurn = false;
 let lateDecision = 'none';
@@ -624,6 +675,89 @@ scenario(/list (?:the )?agents/i, async (c) => {
   await c.message('No sub-agents are running.');
 });
 
+/**
+ * A sub-agent's thread: its turn's start and end, its items (other threadId), and its
+ * turn kept for thread/turns/list of that thread.
+ */
+function subAgentThread(subThreadId) {
+  const turn = {
+    id: `turn_sub_${randomUUID()}`,
+    items: [],
+    status: 'inProgress',
+    error: null,
+    startedAt: nowS(),
+  };
+  const base = { threadId: subThreadId, turnId: turn.id };
+  return {
+    start() {
+      notify('turn/started', { ...base, turn: { ...turn, items: [] } });
+    },
+    started(item) {
+      notify('item/started', { item: { ...item, startedAtMs: Date.now(), completedAtMs: null }, ...base });
+    },
+    completed(item) {
+      const full = { ...item, startedAtMs: item.startedAtMs ?? Date.now(), completedAtMs: Date.now() };
+      turn.items.push(full);
+      notify('item/completed', { item: full, ...base });
+    },
+    /** A message streamed word by word, as the main thread's are. */
+    async message(text, delay = 40) {
+      const item = { type: 'agentMessage', id: `msg_${randomUUID()}`, text: '' };
+      this.started(item);
+      for (const w of text.match(/\S+\s*|\s+/g) ?? []) {
+        await sleep(delay);
+        notify('item/agentMessage/delta', { ...base, itemId: item.id, delta: w });
+      }
+      this.completed({ ...item, text });
+    },
+    end() {
+      turn.status = 'completed';
+      turn.completedAt = nowS();
+      thread.subTurns.set(subThreadId, [...(thread.subTurns.get(subThreadId) ?? []), turn]);
+      appendRollout({ type: 'wandr_fake_subturn', payload: { threadId: subThreadId, turn } });
+      notify('turn/completed', { ...base, turn: { ...turn, items: [] } });
+    },
+  };
+}
+
+/** The spawnAgent call that starts a sub-agent: its thread id. */
+async function spawnHelper(c, prompt) {
+  const subThreadId = `thread_sub_${randomUUID()}`;
+  const call = {
+    type: 'collabAgentToolCall',
+    id: `collab_${randomUUID()}`,
+    tool: 'spawnAgent',
+    status: 'inProgress',
+    senderThreadId: thread.id,
+    receiverThreadIds: [],
+    prompt,
+    agentsStates: {},
+  };
+  c.started(call);
+  await sleep(80);
+  c.completed({
+    ...call,
+    status: 'completed',
+    receiverThreadIds: [subThreadId],
+    agentsStates: { [subThreadId]: { status: 'running', message: null } },
+  });
+  return subThreadId;
+}
+
+// A sub-agent the conversation does not wait for: the turn ends while it works, and its
+// thread says when it is done.
+scenario(/hand off to a helper and move on/i, async (c) => {
+  const id = await spawnHelper(c, 'Summarize the README.');
+  const sub = subAgentThread(id);
+  sub.start();
+  void (async () => {
+    await sleep(500);
+    await sub.message('The README explains how to install and run the app.');
+    sub.end();
+  })();
+  await c.message('A helper is on it.');
+});
+
 // A sub-agent: the call that starts it, its own thread's items (other threadId),
 // then a wait call that reports how it ended.
 scenario(/sub-?agent/i, async (c) => {
@@ -647,7 +781,8 @@ scenario(/sub-?agent/i, async (c) => {
     receiverThreadIds: [subThread],
     agentsStates: { [subThread]: { status: 'running', message: null } },
   });
-  const sub = { threadId: subThread, turnId: `turn_sub_${randomUUID()}` };
+  const sub = subAgentThread(subThread);
+  sub.start();
   const cmd = {
     type: 'commandExecution',
     id: `cmd_${randomUUID()}`,
@@ -657,27 +792,11 @@ scenario(/sub-?agent/i, async (c) => {
     aggregatedOutput: null,
     exitCode: null,
   };
-  notify('item/started', { item: { ...cmd, startedAtMs: Date.now(), completedAtMs: null }, ...sub });
+  sub.started(cmd);
   await sleep(150);
-  notify('item/completed', {
-    item: {
-      ...cmd,
-      status: 'completed',
-      aggregatedOutput: 'README.md\nsrc\n',
-      exitCode: 0,
-      completedAtMs: Date.now(),
-    },
-    ...sub,
-  });
-  notify('item/completed', {
-    item: {
-      type: 'agentMessage',
-      id: `msg_${randomUUID()}`,
-      text: 'Two entries: README.md and src.',
-      completedAtMs: Date.now(),
-    },
-    ...sub,
-  });
+  sub.completed({ ...cmd, status: 'completed', aggregatedOutput: 'README.md\nsrc\n', exitCode: 0 });
+  await sub.message('Two entries: README.md and src.');
+  sub.end();
   const wait = {
     type: 'collabAgentToolCall',
     id: `collab_${randomUUID()}`,
