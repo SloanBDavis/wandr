@@ -26,6 +26,7 @@ interface Locator {
   click(options?: { modifiers?: string[] }): Promise<void>;
   fill(text: string): Promise<void>;
   first(): Locator;
+  count(): Promise<number>;
   last(): Locator;
   filter(options: { hasText: RegExp | string }): Locator;
   getByTestId(id: string): Locator;
