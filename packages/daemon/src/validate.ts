@@ -81,6 +81,11 @@ const MODES: readonly PermissionMode[] = ['default', 'acceptEdits', 'plan', 'aut
 const DECISIONS: readonly PermissionDecision[] = ['allow', 'allowAlways', 'deny'];
 
 const ID_MAX = 128;
+/**
+ * A chat item's id: an agent's own tool call id is part of it, and some are long (a
+ * model that puts a signature in it): a call to stop or answer one must still reach it.
+ */
+const ITEM_ID_MAX = 4096;
 /** What a mod's web code sends its daemon code (`mods.call`), as JSON text. */
 const RPC_ARGS_MAX = 1_000_000;
 const TEXT_MAX = 1_000_000;
@@ -174,8 +179,15 @@ function createParams(v: unknown): CreateSessionParams {
 function parseObject(o: Obj): ClientMessage {
   const t = o['t'];
   switch (t) {
-    case 'hello':
-      return { t, v: int(o, 'v', 0, 1_000_000), token: str(o, 'token', 512) };
+    case 'hello': {
+      const sessionUpdates = optBool(o, 'sessionUpdates');
+      return {
+        t,
+        v: int(o, 'v', 0, 1_000_000),
+        token: str(o, 'token', 512),
+        ...(sessionUpdates === undefined ? {} : { sessionUpdates }),
+      };
+    }
     case 'ping':
       return { t };
     case 'session.create':
@@ -195,6 +207,10 @@ function parseObject(o: Obj): ClientMessage {
     case 'host.info': {
       const machine = optStr(o, 'machine', 32);
       return { t, id: str(o, 'id', ID_MAX, 1), ...(machine === undefined ? {} : { machine }) };
+    }
+    case 'settings.set': {
+      const checkpoints = optBool(obj(o['settings'], 'settings'), 'checkpoints');
+      return { t, id: str(o, 'id', ID_MAX, 1), settings: checkpoints === undefined ? {} : { checkpoints } };
     }
     case 'git.status':
     case 'git.push':
@@ -375,7 +391,7 @@ function parseObject(o: Obj): ClientMessage {
         t,
         id: str(o, 'id', ID_MAX, 1),
         sessionId: str(o, 'sessionId', ID_MAX, 1),
-        itemId: str(o, 'itemId', ID_MAX, 1),
+        itemId: str(o, 'itemId', ITEM_ID_MAX, 1),
       };
     case 'chat.interrupt':
     case 'chat.sendQueued':
@@ -385,7 +401,7 @@ function parseObject(o: Obj): ClientMessage {
       return {
         t,
         sessionId: str(o, 'sessionId', ID_MAX, 1),
-        itemId: str(o, 'itemId', ID_MAX, 1),
+        itemId: str(o, 'itemId', ITEM_ID_MAX, 1),
         decision: oneOf(o, 'decision', DECISIONS),
         ...(message === undefined ? {} : { message }),
       };
@@ -394,7 +410,7 @@ function parseObject(o: Obj): ClientMessage {
       return {
         t,
         sessionId: str(o, 'sessionId', ID_MAX, 1),
-        itemId: str(o, 'itemId', ID_MAX, 1),
+        itemId: str(o, 'itemId', ITEM_ID_MAX, 1),
         answers: stringRecord(o['answers'], 'answers'),
       };
     case 'chat.setMode':
@@ -415,6 +431,8 @@ function parseObject(o: Obj): ClientMessage {
       };
     case 'chat.setFast':
       return { t, sessionId: str(o, 'sessionId', ID_MAX, 1), fast: bool(o, 'fast') };
+    case 'term.clear':
+      return { t, sessionId: str(o, 'sessionId', ID_MAX, 1) };
     case 'term.input':
       return { t, sessionId: str(o, 'sessionId', ID_MAX, 1), data: str(o, 'data', 1_000_000) };
     case 'term.resize':

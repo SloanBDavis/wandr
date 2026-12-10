@@ -27,7 +27,7 @@ Request bodies are limited to 4 KB. Pairing codes are case-insensitive and ignor
 
 1. Open `wss://<host>/ws`. Browsers must connect from the app's origin, the advertised URL, a loopback origin, or an origin in `WANDR_ALLOWED_ORIGINS`. Non-browser clients send no `Origin` and are allowed; the token is the authentication.
 2. Within 5 seconds send `{"t":"hello","v":1,"token":"..."}`. Before `hello` succeeds, frames over 4 KB close the socket.
-3. The daemon answers `ready` with `HostInfo`, then `sessions` (the full list, newest activity first). It sends `sessions` again on every change.
+3. The daemon answers `ready` with `HostInfo`, then `sessions` (the full list, newest activity first). It sends `sessions` again on every change; to a client that sent `"sessionUpdates":true` in `hello`, it sends only what changed instead (`sessions.update`: the sessions new or changed, whole, and the ids of those gone). A turn's progress changes a chat's `preview` and `updatedAt` at most once a second.
 4. A wrong token closes the socket with code **4401** after an `error` frame with code `unauthorized`; a different protocol version closes it with **4400** (`version`). A revoked device is closed with 4401.
 5. Either side may send at any time after that. `ping` is answered with `pong`; the app pings every 15 seconds and treats 40 seconds of silence as a dead link.
 
@@ -41,7 +41,7 @@ Messages that carry an `id` (`session.*`, `fs.list`, `history.list`, `chat.send`
 
 Session contents are streamed only to subscribers. `sub` answers with a snapshot (`chat.snapshot` or `term.snapshot`) carrying the session's current `seq`, followed by live events, each with the next `seq`.
 
-- **Chat** transcripts are a list of `ChatItem`s with stable ids. `chat.item` inserts an item or replaces the one with the same id (new items go at the end); `chat.delta` appends text to a streaming `text` or `thinking` item. Applying events in `seq` order to the snapshot reproduces the daemon's transcript.
+- **Chat** transcripts are a list of `ChatItem`s with stable ids. `chat.item` inserts an item or replaces the one with the same id (new items go at the end); `chat.delta` appends text to a streaming `text` or `thinking` item (sent about every 30 ms while it streams). While a tool runs, its item (with all its output so far) is sent at most about every 100 ms; its end, and the end of its turn, go out at once. Applying events in `seq` order to the snapshot reproduces the daemon's transcript.
 - **Terminals** send `term.snapshot` (an ANSI stream that redraws the screen and scrollback, produced by a headless xterm in a worker thread), then raw output in `term.data`, and `term.exit` when the process ends.
 
 To resume after a dropped connection, send `sub` with `afterSeq` set to the last `seq` applied. The daemon replays the missed events from a bounded log (up to 4000 events or about 4 MB per session) or, if they have fallen out of it, sends a fresh snapshot. Clients must therefore accept a snapshot at any time and replace their state with it. A client that cannot keep up (more than about 1 MB buffered) is also resynchronized with a snapshot once its socket drains.
@@ -66,7 +66,7 @@ Protocol version: **1** (`PROTOCOL_VERSION`).
 
 | `t`                   | Fields                                                                                  | Notes                                                                                                                                                                                                                                                                                                                          |
 | --------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `hello`               | `v: number; token: string`                                                              |                                                                                                                                                                                                                                                                                                                                |
+| `hello`               | `v: number; token: string; sessionUpdates?: boolean`                                    |                                                                                                                                                                                                                                                                                                                                |
 | `ping`                |                                                                                         |                                                                                                                                                                                                                                                                                                                                |
 | `session.create`      | `id: string; params: CreateSessionParams`                                               |                                                                                                                                                                                                                                                                                                                                |
 | `session.rename`      | `id: string; sessionId: string; title: string`                                          |                                                                                                                                                                                                                                                                                                                                |
@@ -90,6 +90,7 @@ Protocol version: **1** (`PROTOCOL_VERSION`).
 | `cursor.connect`      | `id: string`                                                                            | Installs (or removes) wandr's hooks in Cursor's user hooks (~/.cursor/hooks.json, keeping every other hook). Answered with the new `HostInfo.cursor`.                                                                                                                                                                          |
 | `cursor.disconnect`   | `id: string`                                                                            |                                                                                                                                                                                                                                                                                                                                |
 | `host.info`           | `id: string; machine?: string`                                                          | The host as it is now (what `ready` carried when the socket opened): looks for the agents again, at most every few seconds, so one installed or signed in to since the daemon started shows up without a restart. Result: HostInfo                                                                                             |
+| `settings.set`        | `id: string; settings: Partial<HostSettings>`                                           | Changes this computer's settings (those not given stay). Result: HostSettings                                                                                                                                                                                                                                                  |
 | `history.list`        | `id: string; agent?: AgentId; query?: HistoryQuery; machine?: string`                   | Past agent sessions found on the host that can be resumed. Result: ResumableSession[] With `query` (even `{}`): "All chats", see HistoryQuery. Without it: the older resume picker (native agents only unless `agent` is given, newest 50).                                                                                    |
 | `session.archive`     | `id: string; sessionId: string; archived: boolean`                                      | Hide a session from the sidebar (or bring it back). Result: SessionInfo                                                                                                                                                                                                                                                        |
 | `session.commands`    | `id: string; sessionId: string`                                                         | Slash commands available in a session right now. Result: SlashCommand[]                                                                                                                                                                                                                                                        |
@@ -113,25 +114,27 @@ Protocol version: **1** (`PROTOCOL_VERSION`).
 | `chat.stopTask`       | `id: string; sessionId: string; itemId: string`                                         | Stop one running item, a ToolItem with `stoppable` (a sub-agent, a command left running in the background), and nothing else: the turn and the other items go on. Fails when the item is not running or cannot be stopped alone. Result: undefined                                                                             |
 | `term.input`          | `sessionId: string; data: string`                                                       |                                                                                                                                                                                                                                                                                                                                |
 | `term.resize`         | `sessionId: string; cols: number; rows: number`                                         |                                                                                                                                                                                                                                                                                                                                |
+| `term.clear`          | `sessionId: string`                                                                     | Forget the terminal's scrollback (what is on its screen stays). No answer.                                                                                                                                                                                                                                                     |
 | `push.subscribe`      | `id: string; subscription: unknown`                                                     |                                                                                                                                                                                                                                                                                                                                |
 | `push.unsubscribe`    | `id: string; endpoint: string`                                                          |                                                                                                                                                                                                                                                                                                                                |
 
 ### Daemon to client (`ServerMessage`)
 
-| `t`             | Fields                                                                           | Notes                                                                                          |
-| --------------- | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `ready`         | `v: number; host: HostInfo; deviceId: string; vapidPublicKey?: string`           |                                                                                                |
-| `pong`          |                                                                                  |                                                                                                |
-| `error`         | `code: ErrorCode; message: string`                                               |                                                                                                |
-| `res`           | `id: string; ok: true; data?: unknown` or `id: string; ok: false; error: string` |                                                                                                |
-| `sessions`      | `sessions: SessionInfo[]`                                                        | Full session list, sent after `ready` and on every change. Newest activity first.              |
-| `mods`          | `mods: ModInfo[]`                                                                | The computer's mods changed (switched, added, removed, failing): `HostInfo.mods` as it is now. |
-| `chat.snapshot` | `sessionId: string; seq: number; items: ChatItem[]`                              |                                                                                                |
-| `chat.item`     | `sessionId: string; seq: number; item: ChatItem`                                 |                                                                                                |
-| `chat.delta`    | `sessionId: string; seq: number; itemId: string; text: string`                   |                                                                                                |
-| `term.snapshot` | `sessionId: string; seq: number; cols: number; rows: number; data: string`       | `data` is an ANSI byte stream (as a string) that reproduces the current screen + scrollback.   |
-| `term.data`     | `sessionId: string; seq: number; data: string`                                   |                                                                                                |
-| `term.exit`     | `sessionId: string; exitCode: number \| null`                                    |                                                                                                |
+| `t`               | Fields                                                                           | Notes                                                                                                                                                                                                                                   |
+| ----------------- | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ready`           | `v: number; host: HostInfo; deviceId: string; vapidPublicKey?: string`           |                                                                                                                                                                                                                                         |
+| `pong`            |                                                                                  |                                                                                                                                                                                                                                         |
+| `error`           | `code: ErrorCode; message: string`                                               |                                                                                                                                                                                                                                         |
+| `res`             | `id: string; ok: true; data?: unknown` or `id: string; ok: false; error: string` |                                                                                                                                                                                                                                         |
+| `sessions`        | `sessions: SessionInfo[]`                                                        | Full session list, sent after `ready` and on every change. Newest activity first. To a client that asked for updates (`hello.sessionUpdates`): after `ready` only.                                                                      |
+| `sessions.update` | `upsert?: SessionInfo[]; remove?: string[]`                                      | What changed in the session list since the last `sessions` or `sessions.update` (to clients that asked for these in `hello`): sessions new or changed, whole, and the ids of those that are gone. The list stays sorted by `updatedAt`. |
+| `mods`            | `mods: ModInfo[]`                                                                | The computer's mods changed (switched, added, removed, failing): `HostInfo.mods` as it is now.                                                                                                                                          |
+| `chat.snapshot`   | `sessionId: string; seq: number; items: ChatItem[]`                              |                                                                                                                                                                                                                                         |
+| `chat.item`       | `sessionId: string; seq: number; item: ChatItem`                                 |                                                                                                                                                                                                                                         |
+| `chat.delta`      | `sessionId: string; seq: number; itemId: string; text: string`                   |                                                                                                                                                                                                                                         |
+| `term.snapshot`   | `sessionId: string; seq: number; cols: number; rows: number; data: string`       | `data` is an ANSI byte stream (as a string) that reproduces the current screen + scrollback.                                                                                                                                            |
+| `term.data`       | `sessionId: string; seq: number; data: string`                                   |                                                                                                                                                                                                                                         |
+| `term.exit`       | `sessionId: string; exitCode: number \| null`                                    |                                                                                                                                                                                                                                         |
 
 ### Full type listing
 
@@ -151,7 +154,9 @@ Verbatim from `packages/protocol/src/index.ts`:
  *      single-use and expire.
  *   2. Connect: open /ws, send `hello` with the device token. The daemon
  *      answers `ready` (or `error` code "unauthorized" and closes).
- *   3. The daemon pushes `sessions` whenever the session list changes.
+ *   3. The daemon pushes `sessions` whenever the session list changes (or, to a
+ *      client that says it takes them in `hello`, the full list once and then
+ *      only what changed: `sessions.update`).
  *   4. The client subscribes to a session with `sub`. The daemon answers with a
  *      snapshot (`chat.snapshot` or `term.snapshot`) followed by live events.
  *      Reconnecting clients pass `afterSeq` to receive only what they missed
@@ -336,7 +341,11 @@ export interface SessionInfo {
    * before `auto`: default, acceptEdits, plan, bypassPermissions.
    */
   permissionModes?: PermissionMode[];
-  /** Models this session's agent offers, when it reports them per session (Claude Code, ACP). */
+  /**
+   * Models this session's agent offers, when it reports them per session (Claude Code,
+   * ACP) and its agent runs. Left out when they are the agent's (`AgentInfo.models`)
+   * and while it does not run: clients then offer the agent's.
+   */
   models?: string[];
   /** `models` with display names, same order. Absent from older daemons. */
   modelOptions?: ModelOption[];
@@ -413,6 +422,13 @@ export interface SessionInfo {
    * Absent when there are none, and from older daemons.
    */
   queued?: QueuedMessage[];
+  /**
+   * With `queued`: true when those messages wait for the user (`chat.sendQueued`, or
+   * the next `chat.send`), after a turn that was stopped or failed or a restart of
+   * the daemon; false when they go out by themselves. Absent when nothing is queued,
+   * and from older daemons (which held them whenever no turn ran).
+   */
+  queueHeld?: boolean;
 }
 
 /** A message that waits for the agent (`SessionInfo.queued`). It is not in the transcript yet. */
@@ -469,6 +485,18 @@ export interface HostInfo {
   preview?: PreviewInfo;
   /** The mods installed on this computer (also pushed as `mods` when they change). Absent from older daemons. */
   mods?: ModInfo[];
+  /** wandr's settings on this computer (`settings.set`). Absent from older daemons. */
+  settings?: HostSettings;
+}
+
+/** Settings of wandr on a computer, the same for every phone (`HostInfo.settings`). */
+export interface HostSettings {
+  /**
+   * Snapshot the chat's git repository when each turn starts and ends, to show what
+   * the turn changed (`TurnItem.changes`). On unless switched off; switched off for
+   * good on a computer that runs wandr with WANDR_NO_CHECKPOINTS.
+   */
+  checkpoints: boolean;
 }
 
 // --------------------------------------------------------------------- mods
@@ -812,7 +840,11 @@ export interface TurnChanges {
 // ------------------------------------------------------- client -> daemon
 
 export type ClientMessage =
-  | { t: 'hello'; v: number; token: string }
+  /**
+   * `sessionUpdates`: after the first `sessions`, the client takes `sessions.update`
+   * instead of the whole list on every change. Older daemons ignore it.
+   */
+  | { t: 'hello'; v: number; token: string; sessionUpdates?: boolean }
   | { t: 'ping' }
   // --- rpc (all carry `id`, answered by `res`)
   | { t: 'session.create'; id: string; params: CreateSessionParams }
@@ -908,6 +940,8 @@ export type ClientMessage =
    * the daemon started shows up without a restart. Result: HostInfo
    */
   | { t: 'host.info'; id: string; machine?: string }
+  /** Changes this computer's settings (those not given stay). Result: HostSettings */
+  | { t: 'settings.set'; id: string; settings: Partial<HostSettings> }
   /**
    * Past agent sessions found on the host that can be resumed. Result: ResumableSession[]
    * With `query` (even `{}`): "All chats", see HistoryQuery. Without it: the
@@ -995,6 +1029,8 @@ export type ClientMessage =
   // --- terminal
   | { t: 'term.input'; sessionId: string; data: string }
   | { t: 'term.resize'; sessionId: string; cols: number; rows: number }
+  /** Forget the terminal's scrollback (what is on its screen stays). No answer. */
+  | { t: 'term.clear'; sessionId: string }
   // --- push notifications (Web Push)
   | { t: 'push.subscribe'; id: string; subscription: unknown }
   | { t: 'push.unsubscribe'; id: string; endpoint: string };
@@ -1278,8 +1314,17 @@ export type ServerMessage =
   | { t: 'error'; code: ErrorCode; message: string }
   | { t: 'res'; id: string; ok: true; data?: unknown }
   | { t: 'res'; id: string; ok: false; error: string }
-  /** Full session list, sent after `ready` and on every change. Newest activity first. */
+  /**
+   * Full session list, sent after `ready` and on every change. Newest activity first.
+   * To a client that asked for updates (`hello.sessionUpdates`): after `ready` only.
+   */
   | { t: 'sessions'; sessions: SessionInfo[] }
+  /**
+   * What changed in the session list since the last `sessions` or `sessions.update`
+   * (to clients that asked for these in `hello`): sessions new or changed, whole,
+   * and the ids of those that are gone. The list stays sorted by `updatedAt`.
+   */
+  | { t: 'sessions.update'; upsert?: SessionInfo[]; remove?: string[] }
   /** The computer's mods changed (switched, added, removed, failing): `HostInfo.mods` as it is now. */
   | { t: 'mods'; mods: ModInfo[] }
   // --- chat
@@ -1401,6 +1446,7 @@ export interface RpcResults {
   'cursor.connect': CursorStatus;
   'cursor.disconnect': CursorStatus;
   'host.info': HostInfo;
+  'settings.set': HostSettings;
   'machines.link': MachineInfo;
   'machines.unlink': UnlinkResult;
   'preview.list': PreviewServer[];

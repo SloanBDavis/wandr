@@ -11,7 +11,9 @@
  *      single-use and expire.
  *   2. Connect: open /ws, send `hello` with the device token. The daemon
  *      answers `ready` (or `error` code "unauthorized" and closes).
- *   3. The daemon pushes `sessions` whenever the session list changes.
+ *   3. The daemon pushes `sessions` whenever the session list changes (or, to a
+ *      client that says it takes them in `hello`, the full list once and then
+ *      only what changed: `sessions.update`).
  *   4. The client subscribes to a session with `sub`. The daemon answers with a
  *      snapshot (`chat.snapshot` or `term.snapshot`) followed by live events.
  *      Reconnecting clients pass `afterSeq` to receive only what they missed
@@ -196,7 +198,11 @@ export interface SessionInfo {
    * before `auto`: default, acceptEdits, plan, bypassPermissions.
    */
   permissionModes?: PermissionMode[];
-  /** Models this session's agent offers, when it reports them per session (Claude Code, ACP). */
+  /**
+   * Models this session's agent offers, when it reports them per session (Claude Code,
+   * ACP) and its agent runs. Left out when they are the agent's (`AgentInfo.models`)
+   * and while it does not run: clients then offer the agent's.
+   */
   models?: string[];
   /** `models` with display names, same order. Absent from older daemons. */
   modelOptions?: ModelOption[];
@@ -273,6 +279,13 @@ export interface SessionInfo {
    * Absent when there are none, and from older daemons.
    */
   queued?: QueuedMessage[];
+  /**
+   * With `queued`: true when those messages wait for the user (`chat.sendQueued`, or
+   * the next `chat.send`), after a turn that was stopped or failed or a restart of
+   * the daemon; false when they go out by themselves. Absent when nothing is queued,
+   * and from older daemons (which held them whenever no turn ran).
+   */
+  queueHeld?: boolean;
 }
 
 /** A message that waits for the agent (`SessionInfo.queued`). It is not in the transcript yet. */
@@ -329,6 +342,18 @@ export interface HostInfo {
   preview?: PreviewInfo;
   /** The mods installed on this computer (also pushed as `mods` when they change). Absent from older daemons. */
   mods?: ModInfo[];
+  /** wandr's settings on this computer (`settings.set`). Absent from older daemons. */
+  settings?: HostSettings;
+}
+
+/** Settings of wandr on a computer, the same for every phone (`HostInfo.settings`). */
+export interface HostSettings {
+  /**
+   * Snapshot the chat's git repository when each turn starts and ends, to show what
+   * the turn changed (`TurnItem.changes`). On unless switched off; switched off for
+   * good on a computer that runs wandr with WANDR_NO_CHECKPOINTS.
+   */
+  checkpoints: boolean;
 }
 
 // --------------------------------------------------------------------- mods
@@ -672,7 +697,11 @@ export interface TurnChanges {
 // ------------------------------------------------------- client -> daemon
 
 export type ClientMessage =
-  | { t: 'hello'; v: number; token: string }
+  /**
+   * `sessionUpdates`: after the first `sessions`, the client takes `sessions.update`
+   * instead of the whole list on every change. Older daemons ignore it.
+   */
+  | { t: 'hello'; v: number; token: string; sessionUpdates?: boolean }
   | { t: 'ping' }
   // --- rpc (all carry `id`, answered by `res`)
   | { t: 'session.create'; id: string; params: CreateSessionParams }
@@ -768,6 +797,8 @@ export type ClientMessage =
    * the daemon started shows up without a restart. Result: HostInfo
    */
   | { t: 'host.info'; id: string; machine?: string }
+  /** Changes this computer's settings (those not given stay). Result: HostSettings */
+  | { t: 'settings.set'; id: string; settings: Partial<HostSettings> }
   /**
    * Past agent sessions found on the host that can be resumed. Result: ResumableSession[]
    * With `query` (even `{}`): "All chats", see HistoryQuery. Without it: the
@@ -855,6 +886,8 @@ export type ClientMessage =
   // --- terminal
   | { t: 'term.input'; sessionId: string; data: string }
   | { t: 'term.resize'; sessionId: string; cols: number; rows: number }
+  /** Forget the terminal's scrollback (what is on its screen stays). No answer. */
+  | { t: 'term.clear'; sessionId: string }
   // --- push notifications (Web Push)
   | { t: 'push.subscribe'; id: string; subscription: unknown }
   | { t: 'push.unsubscribe'; id: string; endpoint: string };
@@ -1138,8 +1171,17 @@ export type ServerMessage =
   | { t: 'error'; code: ErrorCode; message: string }
   | { t: 'res'; id: string; ok: true; data?: unknown }
   | { t: 'res'; id: string; ok: false; error: string }
-  /** Full session list, sent after `ready` and on every change. Newest activity first. */
+  /**
+   * Full session list, sent after `ready` and on every change. Newest activity first.
+   * To a client that asked for updates (`hello.sessionUpdates`): after `ready` only.
+   */
   | { t: 'sessions'; sessions: SessionInfo[] }
+  /**
+   * What changed in the session list since the last `sessions` or `sessions.update`
+   * (to clients that asked for these in `hello`): sessions new or changed, whole,
+   * and the ids of those that are gone. The list stays sorted by `updatedAt`.
+   */
+  | { t: 'sessions.update'; upsert?: SessionInfo[]; remove?: string[] }
   /** The computer's mods changed (switched, added, removed, failing): `HostInfo.mods` as it is now. */
   | { t: 'mods'; mods: ModInfo[] }
   // --- chat
@@ -1261,6 +1303,7 @@ export interface RpcResults {
   'cursor.connect': CursorStatus;
   'cursor.disconnect': CursorStatus;
   'host.info': HostInfo;
+  'settings.set': HostSettings;
   'machines.link': MachineInfo;
   'machines.unlink': UnlinkResult;
   'preview.list': PreviewServer[];
