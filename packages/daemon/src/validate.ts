@@ -88,6 +88,8 @@ const ID_MAX = 128;
 const ITEM_ID_MAX = 4096;
 /** What a mod's web code sends its daemon code (`mods.call`), as JSON text. */
 const RPC_ARGS_MAX = 1_000_000;
+/** Mods one connection listens to (`mods.listen`): more than anyone installs. */
+const MODS_LISTEN_MAX = 500;
 const TEXT_MAX = 1_000_000;
 const ATTACHMENT_MAX = 15_000_000; // base64 chars
 
@@ -329,6 +331,17 @@ function parseObject(o: Obj): ClientMessage {
         what: str(o, 'what', 200, 1),
         error: str(o, 'error', 2000),
       };
+    case 'mods.listen': {
+      const mods = o['mods'];
+      if (!Array.isArray(mods) || mods.length > MODS_LISTEN_MAX)
+        throw new Invalid('mods must be a short list');
+      const ids: string[] = [];
+      for (const m of mods as unknown[]) {
+        if (typeof m !== 'string' || m.length < 1 || m.length > 64) throw new Invalid('mods must be mod ids');
+        ids.push(m);
+      }
+      return { t, mods: ids };
+    }
     case 'machines.unlink':
       return { t, id: str(o, 'id', ID_MAX, 1), machine: str(o, 'machine', 32, 1) };
     case 'history.list': {

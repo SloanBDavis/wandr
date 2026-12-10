@@ -40,9 +40,47 @@ const PANE_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 type Run = WebRun & { cleanup?: () => unknown };
 
+/** A handler of a mod's events (`wandr.on`), of one run of its web code. */
+interface Listener {
+  mod: string;
+  gen: number;
+  name: string;
+  handler: (data: unknown) => unknown;
+}
+
 const runs = new Map<string, Run>();
+const listeners = new Set<Listener>();
 let gens = 0;
 let seqs = 0;
+
+/** The computer sends this device the events of the mods that listen here, and no others. */
+const listen = (): void => client.listenMods([...new Set([...listeners].map((l) => l.mod))]);
+
+/** Takes away a run's handlers of events. */
+function dropListeners(gen: number): void {
+  let dropped = false;
+  for (const l of listeners)
+    if (l.gen === gen) {
+      listeners.delete(l);
+      dropped = true;
+    }
+  if (dropped) listen();
+}
+
+/** A mod's event (`mods.event`): to the handlers its current run has for it. */
+function hear(mod: string, name: string, data: unknown): void {
+  const gen = runs.get(mod)?.gen;
+  for (const l of Array.from(listeners)) {
+    if (l.mod !== mod || l.gen !== gen || l.name !== name || !listeners.has(l)) continue;
+    const what = `on ${name}`;
+    try {
+      const out = l.handler(data);
+      if (out instanceof Promise) out.catch((err: unknown) => reportFault(mod, l.gen, what, err));
+    } catch (err) {
+      reportFault(mod, l.gen, what, err);
+    }
+  }
+}
 
 function publish(): void {
   webRuns.value = new Map([...runs].map(([id, r]) => [id, { ...r }]));
@@ -52,6 +90,7 @@ const current = (r: WebRun): boolean => runs.get(r.mod)?.gen === r.gen;
 
 function fail(r: WebRun, what: string, err: unknown): void {
   dropEntries(r.gen);
+  dropListeners(r.gen);
   r.status = 'failed';
   r.error = describe(err);
   reportFault(r.mod, r.gen, what, err);
@@ -72,6 +111,7 @@ function stop(id: string): void {
   if (r === undefined) return;
   runs.delete(id);
   dropEntries(r.gen);
+  dropListeners(r.gen);
   cleanUp(r);
   publish();
 }
@@ -106,7 +146,7 @@ function api(r: WebRun): WandrWeb {
       return onComputer.value;
     },
   };
-  const web: Omit<WandrWeb, 'h' | 'Fragment' | 'call'> = {
+  const web: Omit<WandrWeb, 'h' | 'Fragment' | 'call' | 'on'> = {
     api: MOD_API_VERSION,
     version: host.peek()?.daemonVersion ?? '',
     mod: { id: r.mod, name: r.name },
@@ -182,8 +222,24 @@ function api(r: WebRun): WandrWeb {
     if (typeof name !== 'string' || name === '') return Promise.reject(new Error('call needs a name'));
     return client.rpc({ t: 'mods.call', mod: r.mod, name, ...(args === undefined ? {} : { args }) });
   };
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Preact's h and Fragment, and a JSON answer, as the API types them
-  return { ...web, h, Fragment, call } as unknown as WandrWeb;
+  const on = (name: unknown, handler: unknown): (() => void) => {
+    if (typeof name !== 'string' || name === '') throw new Error('on needs the name of an event');
+    if (typeof handler !== 'function') throw new Error(`on("${name}") needs a function`);
+    if (!live()) return () => undefined;
+    const l: Listener = {
+      mod: r.mod,
+      gen: r.gen,
+      name,
+      handler: (data) => Reflect.apply(handler, undefined, [data]),
+    };
+    listeners.add(l);
+    listen();
+    return () => {
+      if (listeners.delete(l)) listen();
+    };
+  };
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Preact's h and Fragment, and JSON answers and events, as the API types them
+  return { ...web, h, Fragment, call, on } as unknown as WandrWeb;
 }
 
 async function start(m: ModInfo & { web: string }): Promise<void> {
@@ -247,6 +303,7 @@ export function startMods(): void {
   Object.defineProperty(globalThis, Symbol.for('wandr.jsx'), {
     value: Object.freeze({ jsx, jsxs, Fragment }),
   });
+  client.modEvent = hear;
   let asked: unknown = null;
   effect(() => {
     const info = host.value;

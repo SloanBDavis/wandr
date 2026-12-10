@@ -27,6 +27,17 @@ import {
 
 const MODS = join(REPO, 'e2e/mods');
 
+declare global {
+  interface Window {
+    /** What one socket carried of mods' events (the Pulse test). */
+    e2ePulse?: { events: number; listen: string[] };
+  }
+}
+
+/** The app asks for no mod's events, or Pulse's. */
+const NONE = JSON.stringify({ t: 'mods.listen', mods: [] });
+const PULSE = JSON.stringify({ t: 'mods.listen', mods: ['pulse'] });
+
 /** `wandr mod add <example> --yes`, once per daemon. */
 async function install(daemon: Daemon, ...names: string[]): Promise<void> {
   for (const name of names) {
@@ -41,6 +52,9 @@ async function remove(daemon: Daemon, ...names: string[]): Promise<void> {
   // oxlint-disable-next-line no-await-in-loop -- one at a time, as a user would
   for (const name of names) await daemon.cli('mod', 'remove', name, '--purge');
 }
+
+/** Mod Pulse's line at the foot of the sidebar (e2e/mods/pulse). */
+const pulse = (phone: Phone): ReturnType<Phone['page']['locator']> => phone.testId('pulse');
 
 const modRow = (phone: Phone, id: string): ReturnType<Phone['page']['locator']> =>
   phone.page.locator(`[data-testid="mod-row"][data-mod="${id}"]`);
@@ -336,6 +350,79 @@ test.describe('on a computer', () => {
     await daemon.cli('mod', 'enable', 'shortcuts');
     await expect(place(phone, 'shortcuts', 'composer.chips')).toContainText('Add tests');
     expect(await phone.page.evaluate(() => 'e2eSamePage' in window)).toBe(true);
+  });
+
+  test("the daemon code's events reach the web code that listens, on every device, and stop with it", async ({
+    phone,
+    newPhone,
+    daemon,
+  }) => {
+    await install(daemon, 'pulse');
+    const other = await newPhone();
+    await other.pair();
+    // What reaches this device over its socket: the mods' events, and which mods it asks for.
+    await phone.page.evaluate(() => {
+      const ws = window.e2eSockets?.findLast((s) => s.readyState === 1);
+      if (ws === undefined) throw new Error('no open socket');
+      const seen = { events: 0, listen: [] as string[] };
+      window.e2ePulse = seen;
+      ws.addEventListener('message', (e: MessageEvent<string>) => {
+        if (e.data.startsWith('{"t":"mods.event"')) seen.events += 1;
+      });
+      const write = ws.send.bind(ws);
+      ws.send = (data: string) => {
+        if (data.startsWith('{"t":"mods.listen"')) seen.listen.push(data);
+        write(data);
+      };
+    });
+    const seen = (): Promise<{ events: number; listen: string[] }> =>
+      phone.page.evaluate(() => window.e2ePulse ?? { events: 0, listen: [] });
+    const listening = async (): Promise<string | undefined> => (await seen()).listen.at(-1);
+    await openSidebar(phone);
+    await openSidebar(other);
+    await expect(pulse(phone)).toContainText('Heard 0');
+    await expect(pulse(other)).toContainText('Heard 0');
+
+    // Asked from the other device: both hear it, from the computer.
+    await pulse(other).getByText('Pulse the computer').click();
+    await expect(pulse(phone)).toContainText('Heard 1, the last #1');
+    await expect(pulse(other)).toContainText('Heard 1, the last #1');
+    expect((await seen()).events).toBe(1);
+
+    // This device stops listening: it hears nothing more, and the computer sends it nothing.
+    await pulse(phone).getByText('Stop listening').click();
+    await expect.poll(listening).toBe(NONE);
+    await pulse(other).getByText('Pulse the computer').click();
+    await pulse(other).getByText('Pulse the computer').click();
+    await expect(pulse(other)).toContainText('Heard 3, the last #3');
+    await expect(pulse(phone)).toContainText('Heard 1, the last #1');
+    expect((await seen()).events).toBe(1);
+
+    // Listening again: it hears the next one.
+    await pulse(phone).getByText('Listen').click();
+    await expect.poll(listening).toBe(PULSE);
+    await pulse(phone).getByText('Pulse the computer').click();
+    await expect(pulse(phone)).toContainText('Heard 2, the last #4');
+    await expect(pulse(other)).toContainText('Heard 4, the last #4');
+
+    // More than an event may carry: the daemon code's emit throws, and the call fails with its words.
+    await pulse(phone).getByText('Pulse too much').click();
+    await expect(phone.testId('toast')).toContainText('emit(): the data is more than 64 KB of JSON');
+
+    // Switched off: its handlers go with it, and the device stops asking for its events.
+    await daemon.cli('mod', 'disable', 'pulse');
+    await expect(pulse(phone)).toHaveCount(0);
+    await expect.poll(listening).toBe(NONE);
+    // On again: the new run's handler alone hears, once.
+    await daemon.cli('mod', 'enable', 'pulse');
+    await expect(pulse(phone)).toContainText('Heard 0');
+    await expect.poll(listening).toBe(PULSE);
+    const before = (await seen()).events;
+    await pulse(other).getByText('Pulse the computer').click();
+    await expect(pulse(phone)).toContainText('Heard 1, the last #1');
+    expect((await seen()).events).toBe(before + 1);
+    await remove(daemon, 'pulse');
+    await expect(pulse(phone)).toHaveCount(0);
   });
 
   test('wandr mod new: its web.tsx puts a button in chats that asks its daemon code', async ({

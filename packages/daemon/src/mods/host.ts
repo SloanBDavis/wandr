@@ -110,6 +110,8 @@ export interface ModHostOptions {
   changed(): Promise<void>;
   /** These harnesses went away or were replaced: their chats' agents stop. */
   stopAgents(agents: ReadonlySet<string>): Promise<void>;
+  /** A mod's event for its web code (`mods.event`, as JSON text): to the clients that listen to it. */
+  event(mod: string, frame: string): void;
 }
 
 const describe = (err: unknown): string => describeError(err);
@@ -463,6 +465,11 @@ export class ModHost implements ChatMods {
         if (run.rpcs.has(name)) throw new Error(`rpc(): "${name}" is taken`);
         run.rpcs.set(name, handler);
         this.notify();
+      },
+      emit: (name, json) => {
+        alive();
+        const head = `{"t":"mods.event","mod":${JSON.stringify(mod.id)},"name":${JSON.stringify(name)}`;
+        this.opts.event(mod.id, json === undefined ? `${head}}` : `${head},"data":${json}}`);
       },
       fault: (what, err) => this.fault(mod, what, err),
     };

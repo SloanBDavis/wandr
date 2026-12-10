@@ -98,6 +98,7 @@ Protocol version: **1** (`PROTOCOL_VERSION`).
 | `mods.enable`         | `id: string; mod: string; enabled: boolean`                                             | Switches a mod on or off; it takes effect at once. Only from the computer itself (`ModsList.canManage`); refused otherwise. Result: ModsList                                                                                                                                                                                   |
 | `mods.call`           | `id: string; mod: string; name: string; args?: unknown`                                 | Calls a function a mod's daemon code registered (`wandr.rpc`), for its web code (`wandr.call`): `args` and the result are JSON. A mod's web code calls only its own mod's functions. Fails with the function's error when it throws, and when it is not there or takes longer than 30 seconds. Result: what it returned (JSON) |
 | `mods.fault`          | `mod: string; what: string; error: string`                                              | A mod's web code failed on this device (its `activate`, or something it draws): the computer counts it on the mod (`ModInfo.errors`, `lastError`). No answer.                                                                                                                                                                  |
+| `mods.listen`         | `mods: string[]`                                                                        | The mods whose events (`mods.event`) this connection takes: those whose web code listens on this device (`wandr.on`). Replaces the list sent before; `[]` takes none. Sent again after each `ready`. No answer.                                                                                                                |
 | `sub`                 | `sessionId: string; afterSeq?: number`                                                  |                                                                                                                                                                                                                                                                                                                                |
 | `unsub`               | `sessionId: string`                                                                     |                                                                                                                                                                                                                                                                                                                                |
 | `chat.send`           | `id: string; sessionId: string; text: string; attachments?: Attachment[]; key?: string` | Send a message. While the agent cannot take one it joins `SessionInfo.queued` instead of the transcript. `key` (any string the client makes up) makes a retry safe: a second send with the same key in the same session is answered with the first one's item id and sends nothing.                                            |
@@ -129,6 +130,7 @@ Protocol version: **1** (`PROTOCOL_VERSION`).
 | `sessions`        | `sessions: SessionInfo[]`                                                        | Full session list, sent after `ready` and on every change. Newest activity first. To a client that asked for updates (`hello.sessionUpdates`): after `ready` only.                                                                      |
 | `sessions.update` | `upsert?: SessionInfo[]; remove?: string[]`                                      | What changed in the session list since the last `sessions` or `sessions.update` (to clients that asked for these in `hello`): sessions new or changed, whole, and the ids of those that are gone. The list stays sorted by `updatedAt`. |
 | `mods`            | `mods: ModInfo[]`                                                                | The computer's mods changed (switched, added, removed, failing): `HostInfo.mods` as it is now.                                                                                                                                          |
+| `mods.event`      | `mod: string; name: string; data?: unknown`                                      | A mod's daemon code sent its web code an event (`wandr.emit`), to the connections that listen to the mod (`mods.listen`). `data` is JSON (64 KB at most), absent when none was given.                                                   |
 | `chat.snapshot`   | `sessionId: string; seq: number; items: ChatItem[]`                              |                                                                                                                                                                                                                                         |
 | `chat.item`       | `sessionId: string; seq: number; item: ChatItem`                                 |                                                                                                                                                                                                                                         |
 | `chat.delta`      | `sessionId: string; seq: number; itemId: string; text: string`                   |                                                                                                                                                                                                                                         |
@@ -971,6 +973,12 @@ export type ClientMessage =
    * computer counts it on the mod (`ModInfo.errors`, `lastError`). No answer.
    */
   | { t: 'mods.fault'; mod: string; what: string; error: string }
+  /**
+   * The mods whose events (`mods.event`) this connection takes: those whose web code
+   * listens on this device (`wandr.on`). Replaces the list sent before; `[]` takes none.
+   * Sent again after each `ready`. No answer.
+   */
+  | { t: 'mods.listen'; mods: string[] }
   // --- subscriptions
   | { t: 'sub'; sessionId: string; afterSeq?: number }
   | { t: 'unsub'; sessionId: string }
@@ -1327,6 +1335,12 @@ export type ServerMessage =
   | { t: 'sessions.update'; upsert?: SessionInfo[]; remove?: string[] }
   /** The computer's mods changed (switched, added, removed, failing): `HostInfo.mods` as it is now. */
   | { t: 'mods'; mods: ModInfo[] }
+  /**
+   * A mod's daemon code sent its web code an event (`wandr.emit`), to the connections
+   * that listen to the mod (`mods.listen`). `data` is JSON (64 KB at most), absent when
+   * none was given.
+   */
+  | { t: 'mods.event'; mod: string; name: string; data?: unknown }
   // --- chat
   | { t: 'chat.snapshot'; sessionId: string; seq: number; items: ChatItem[] }
   | { t: 'chat.item'; sessionId: string; seq: number; item: ChatItem }

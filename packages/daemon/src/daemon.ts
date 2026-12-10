@@ -37,6 +37,7 @@ import { ModHost } from './mods/host.ts';
 import { refreshCursor } from './cursor/hooks.ts';
 import {
   ConnectionRegistry,
+  modEventsTopic,
   SESSION_UPDATES_TOPIC,
   SESSIONS_TOPIC,
   type ClientContext,
@@ -230,6 +231,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       await detecting;
     },
     stopAgents: (agents) => manager.stopAgents(agents),
+    event: (mod, frame) => serverRef.current?.publish(modEventsTopic(mod), frame),
   });
   await mods.reload();
   manager.mods = mods;

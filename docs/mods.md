@@ -195,6 +195,12 @@ wandr.rpc('stats', async (args, caller) => ({ pings: 3, fromPhone: !caller.local
 
 API 1.1. A function the mod's [web code](#web-code) calls with `wandr.call('stats', args)`: see [Calling the computer](#calling-the-computer).
 
+```ts
+wandr.emit('build', { status: 'done', seconds: 42 });
+```
+
+API 1.2. An event for the web code, on every device where it listens (`wandr.on('build', …)`): see [Hearing from the computer](#hearing-from-the-computer).
+
 ### Agents with code: the harness kit
 
 For an agent that does not speak ACP (an HTTP API, a library, a CLI with its own protocol), the harness kit turns your code into an agent of the picker:
@@ -336,6 +342,7 @@ A mod's web file needs API 1.1: write `"api": "^1.1"` (`"^1.2"` for what API 1.2
 | `pane({ id, name, icon, monogram, render })`                | A new kind of [pane](#panes).                                                                                                                         |
 | `renderTool(tool, Component)`                               | Draws a [tool's calls](#tool-calls).                                                                                                                  |
 | `call(name, args?)`                                         | Calls a [function of the daemon code](#calling-the-computer). Resolves with what it returns.                                                          |
+| `on(name, handler)`                                         | API 1.2. Hears the daemon code's [events](#hearing-from-the-computer). Returns a function that stops it.                                              |
 
 None of these need `this`: `const { ui, useState, call } = wandr` works.
 
@@ -438,6 +445,30 @@ const stats = await wandr.call<{ pings: number }>('stats', { since: Date.now() -
 - A paired phone can call them too: `caller.local` says whether the call comes from the computer itself. Check it before doing anything a phone should not.
 - What a function throws rejects the call with its message (and counts as the mod's error). A function that takes longer than 30 seconds, or one that is not there, rejects too.
 
+### Hearing from the computer
+
+API 1.2. The daemon code can also speak first: `wandr.emit(name, data)` sends an event to the web code on every device that listens, without being asked (a build finished, a file changed).
+
+```ts
+// daemon.ts
+watcher.on('change', (file) => wandr.emit('changed', { file }));
+```
+
+```tsx
+// web.tsx
+wandr.slot('sidebar.footer', () => {
+  const [file, setFile] = wandr.useState<string | undefined>(undefined);
+  // What `on` returns stops it: here, when the component goes.
+  wandr.useEffect(() => wandr.on<{ file: string }>('changed', (e) => setFile(e.file)), []);
+  return <wandr.ui.Row icon="doc" title="Last change" value={file ?? '–'} />;
+});
+```
+
+- `name` is letters, digits, `.`, `:`, `_` or `-`, 64 at most. `data` is JSON, at most 64 KB of it; `emit` throws when either is not. Data is optional.
+- An event goes to the devices connected then whose web code listens to it: the computer sends a device a mod's events only while that device listens to at least one. A device that is not connected misses it, so an event is news, not state: keep what a device must not miss where a function (`wandr.rpc`) can read it, and read it again when the web code starts.
+- `on(name, handler)` returns a function that stops it. Everything the web code listens to stops by itself when the mod stops on the device (switched off, removed or changed). What a handler throws counts as the mod's error.
+- Only the mod's own web code hears its events, but on every device, a paired phone included.
+
 ### What is the API in the app
 
 The `wandr` object, the props each place, pane and tool view gets, the `ui` components and their props, and the [design tokens](#themes). Not the app's markup, its class names, its other modules or its global variables: a mod that reaches for them may break in any release. Style what you draw with the tokens (`style={{ color: 'var(--label-2)' }}`).
@@ -478,7 +509,7 @@ Other rules work, but the app's class names are not part of the API: they may ch
 
 ## Compatibility
 
-The mod API has its own version, separate from wandr's: this wandr gives API **1.2.0**. A mod says which versions it works with in `api`, a semver range: `^1` for what API 1.0 has, `^1.1` for a mod with web code or `wandr.rpc`, `^1.2` for what [API 1.2](#api-12-more-of-what-an-agent-does) adds (sub-agents, tool details, the chat's controls, messages during a turn, and more in the app).
+The mod API has its own version, separate from wandr's: this wandr gives API **1.2.0**. A mod says which versions it works with in `api`, a semver range: `^1` for what API 1.0 has, `^1.1` for a mod with web code or `wandr.rpc`, `^1.2` for what [API 1.2](#api-12-more-of-what-an-agent-does) adds (sub-agents, tool details, the chat's controls, messages during a turn, [events for the web code](#hearing-from-the-computer), and more in the app).
 
 - Within a major version (1.x), the API only grows: new functions and new optional fields. A mod written for 1.0 runs on every wandr that has API 1.
 - A breaking change means API 2. wandr then gives API 1 alongside it to the mods that ask for it; stopping that is announced in the release notes at least one release ahead.
@@ -507,7 +538,7 @@ A mod's code runs inside wandr on your computer, as you: it can read your files,
 
 - **Only on the computer.** Mods are installed and removed with the `wandr mod` command, in a terminal on the computer. Nothing reaches the computer over the network to add or remove one: not a paired phone, not a linked computer.
 - **Switched only on the computer.** A paired phone sees the list of mods, what each adds and whether it runs, but cannot switch one on or off: the switches are only in wandr opened on the computer itself (the Mac app, or `http://localhost:7777` in a browser there). A mod can run anything as you; a phone that can switch one on could get past what the phone is otherwise allowed. wandr tells the computer apart by the connection: it comes from the computer itself, to a local address, through no proxy (Tailscale, a tunnel or a reverse proxy add headers that say so).
-- **Web code runs on every device.** It is installed with the mod, on the computer, and then runs in the app on each device that opens it, a paired phone included, with what the app there can do. Its functions on the computer can be called from a phone: check `caller.local` in `wandr.rpc` before doing what only the computer should.
+- **Web code runs on every device.** It is installed with the mod, on the computer, and then runs in the app on each device that opens it, a paired phone included, with what the app there can do. Its functions on the computer can be called from a phone: check `caller.local` in `wandr.rpc` before doing what only the computer should. Its events (`wandr.emit`) reach a phone too.
 - A theme can restyle the app but not run code: it is a stylesheet.
 
 ## The CLI

@@ -828,6 +828,12 @@ export type ClientMessage =
    * computer counts it on the mod (`ModInfo.errors`, `lastError`). No answer.
    */
   | { t: 'mods.fault'; mod: string; what: string; error: string }
+  /**
+   * The mods whose events (`mods.event`) this connection takes: those whose web code
+   * listens on this device (`wandr.on`). Replaces the list sent before; `[]` takes none.
+   * Sent again after each `ready`. No answer.
+   */
+  | { t: 'mods.listen'; mods: string[] }
   // --- subscriptions
   | { t: 'sub'; sessionId: string; afterSeq?: number }
   | { t: 'unsub'; sessionId: string }
@@ -1184,6 +1190,12 @@ export type ServerMessage =
   | { t: 'sessions.update'; upsert?: SessionInfo[]; remove?: string[] }
   /** The computer's mods changed (switched, added, removed, failing): `HostInfo.mods` as it is now. */
   | { t: 'mods'; mods: ModInfo[] }
+  /**
+   * A mod's daemon code sent its web code an event (`wandr.emit`), to the connections
+   * that listen to the mod (`mods.listen`). `data` is JSON (64 KB at most), absent when
+   * none was given.
+   */
+  | { t: 'mods.event'; mod: string; name: string; data?: unknown }
   // --- chat
   | { t: 'chat.snapshot'; sessionId: string; seq: number; items: ChatItem[] }
   | { t: 'chat.item'; sessionId: string; seq: number; item: ChatItem }

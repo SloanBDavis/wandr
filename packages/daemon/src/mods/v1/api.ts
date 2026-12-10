@@ -15,6 +15,8 @@ const strOf = (v: unknown): string | undefined => (typeof v === 'string' ? v : u
 const SERVER_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 const COMMAND_NAME = /^[a-z0-9][a-z0-9:_-]{0,63}$/;
 const RPC_NAME = /^[A-Za-z0-9][\w.:-]{0,63}$/;
+/** An event's data, as JSON (`emit`): what a message to every device may carry. */
+const EVENT_MAX = 64 * 1024;
 
 function line(parts: unknown[]): string {
   return parts.map((p) => (typeof p === 'string' ? p : describeError(p))).join(' ');
@@ -101,6 +103,22 @@ export function buildV1(r: ModRegistrar, apiVersion: string): Wandr {
         const out: unknown = await Reflect.apply(handler, undefined, [args, { ...caller }]);
         return out;
       });
+    },
+    emit(name: string, data?: unknown) {
+      if (typeof name !== 'string' || !RPC_NAME.test(name))
+        throw new Error('emit(): the name must be letters, digits, ".", ":", "_" or "-" (64 at most)');
+      let json: string | undefined;
+      if (data !== undefined) {
+        try {
+          json = JSON.stringify(data) as string | undefined;
+        } catch (err) {
+          throw new Error(`emit(): the data must be JSON: ${describeError(err)}`, { cause: err });
+        }
+        if (json === undefined) throw new Error('emit(): the data must be JSON');
+        if (Buffer.byteLength(json) > EVENT_MAX)
+          throw new Error(`emit(): the data is more than ${EVENT_MAX / 1024} KB of JSON`);
+      }
+      r.emit(name, json);
     },
   };
   return Object.freeze(wandr);
