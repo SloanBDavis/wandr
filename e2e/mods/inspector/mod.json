@@ -1,0 +1,8 @@
+{
+  "id": "inspector",
+  "name": "Inspector",
+  "version": "1.0.0",
+  "description": "Shows what web code learns of a chat and its tool calls, and draws them with the app's renderers.",
+  "api": "^1.2",
+  "web": "web.tsx"
+}
