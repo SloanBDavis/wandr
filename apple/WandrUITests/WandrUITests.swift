@@ -438,7 +438,11 @@ final class WandrUITests: XCTestCase {
       let pct = app.webViews.descendants(matching: .staticText)
         .matching(NSPredicate(format: "value == %@ OR label == %@", "21%", "21%")).firstMatch
       XCTAssertTrue(pct.waitForExistence(timeout: 5), "the context ring's percentage is not in the page")
-      let onRing = pct.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+      // A point fixed to the window: pointing at the ring hides the percentage it was found by.
+      let window = app.windows.firstMatch
+      let origin = window.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+      let onRing = origin.withOffset(
+        CGVector(dx: pct.frame.midX - window.frame.minX, dy: pct.frame.midY - window.frame.minY))
       onRing.hover()
       let hovered = pageSays("42k / 200k", within: 5)
       shot("06-shell-context-hover")
