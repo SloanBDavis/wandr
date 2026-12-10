@@ -688,6 +688,11 @@ function useFollow(ref: RefObject<HTMLElement | null>, on: boolean): void {
       lastTop = top;
     };
     const ro = new ResizeObserver(() => {
+      // A scroll up whose event has not come yet (it comes after this callback, in the
+      // same frame) still counts: the reader moved, so the view stays where they put it.
+      // (Content that shrank pulls the top back too, but then the view is still at its end.)
+      const top = el.scrollTop;
+      if (top < lastTop - 1 && el.scrollHeight - top - el.clientHeight >= 8) pinned = false;
       if (pinned) toEnd();
     });
     ro.observe(inner);

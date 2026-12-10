@@ -114,9 +114,15 @@ test('Claude Code: watching a command that runs, the sheet follows its output un
   await expect.poll(() => fromEnd(body)).toBeLessThan(8);
   await shot(phone, 'watch-follow');
   // Scrolled up: it stays where the reader is, as more comes.
+  // (The output may run only a little past the sheet yet: the scroll can stop at the top.)
   await body.evaluate((e) => e.scrollBy(0, -120));
+  const top = await body.evaluate((e) => e.scrollTop);
+  const away = await fromEnd(body);
+  expect(away).toBeGreaterThan(8);
   await expect(out).toContainText('change 14', { timeout: 5000 });
-  expect(await fromEnd(body)).toBeGreaterThan(60);
+  // Not pulled back to the end: where the reader put it, with the new lines below.
+  expect(await body.evaluate((e) => e.scrollTop)).toBe(top);
+  expect(await fromEnd(body)).toBeGreaterThan(away);
   // Back at the end: followed again.
   await body.evaluate((e) => e.scrollTo(0, e.scrollHeight));
   await expect(out).toContainText('change 16', { timeout: 5000 });
