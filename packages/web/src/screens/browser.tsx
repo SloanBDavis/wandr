@@ -34,7 +34,7 @@ import {
   type NativeEvent,
   type PageState,
 } from '../lib/native-browser';
-import { focusPane } from '../lib/nav';
+import { focusPane, isFocusedPane } from '../lib/nav';
 import { conn, host, isDemo, sessionById, sessions } from '../lib/state';
 import { load, save } from '../lib/storage';
 import { copyText, haptic, soon } from '../lib/util';
@@ -756,12 +756,17 @@ export default function BrowserScreen({
   };
 
   // First shown: the page it was at. A blank one asks for an address (in the focused
-  // pane only: focus moves the panes' focus too).
+  // pane only, still so when the field takes the keyboard: a key pressed meanwhile may
+  // have focused another tile, and focus moves the panes' focus too).
   const topRef = useRef(top);
+  const paneRef = useRef(paneKey);
   useEffect(() => {
     const at = hereRef.current;
     if (at === undefined) {
-      if (topRef.current) soon(() => inputRef.current?.focus());
+      if (topRef.current)
+        soon(() => {
+          if (isFocusedPane(paneRef.current)) inputRef.current?.focus();
+        });
     } else void showRef.current(at);
   }, []);
 

@@ -198,6 +198,13 @@ function commit(next: Tree<Pane> | null, focus: number | undefined, write = true
 /** The focused pane's key. */
 const focusKey = (): number | undefined => panes.peek()[focused.peek()]?.k;
 
+/**
+ * Whether pane `k` is the focused one now. For a tile that puts the keyboard in itself
+ * after it shows (an effect, after paint): a key pressed before then may have focused
+ * another tile, and focus moved into this one would take it back (app.tsx).
+ */
+export const isFocusedPane = (k: number): boolean => focusKey() === k;
+
 /** One pane, alone. */
 function alone(r: Route): void {
   const p = pane(r);

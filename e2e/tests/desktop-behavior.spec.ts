@@ -133,6 +133,36 @@ test('tiles from the keyboard: right, below, a terminal, and focus that follows'
   await expect(panes(phone).nth(0).getByTestId('composer-input')).toBeFocused();
 });
 
+test('a key pressed as a new terminal shows: the tile it focuses keeps the focus', async ({ phone }) => {
+  const m = await mod(phone);
+  await newChat(phone, 'claude');
+  await send(phone, 'hello tiles');
+  await waitTurn(phone, 1);
+  await phone.testId('composer-input').focus();
+  // ⌥⌘\ the moment the terminal is on the page, before it has put the keyboard in itself
+  // (on a busy machine a key can come first): a new chat below it, focused.
+  await phone.page.evaluate((meta) => {
+    const seen = new MutationObserver(() => {
+      if (!document.querySelector('.pane [data-testid="screen-terminal"]')) return;
+      seen.disconnect();
+      const init = { key: '\\', code: 'Backslash', altKey: true, bubbles: true, cancelable: true };
+      const press = new KeyboardEvent('keydown', { ...init, metaKey: meta, ctrlKey: !meta });
+      (document.activeElement ?? document.body).dispatchEvent(press);
+    });
+    seen.observe(document.body, { subtree: true, childList: true });
+  }, m === 'Meta');
+  await phone.page.keyboard.press(`${m}+Backslash`);
+  await expect(panes(phone)).toHaveCount(2);
+  await phone.page.keyboard.press('Control+Backquote');
+  await expect(panes(phone)).toHaveCount(3);
+  // The terminal ready (its xterm made, in the same step that would focus it): it has not
+  // taken the keyboard, nor the tiles' focus, back.
+  await expect(panes(phone).nth(1).locator('.xterm-helper-textarea')).toHaveCount(1);
+  await expect(panes(phone).nth(1).locator('.xterm-helper-textarea')).not.toBeFocused();
+  await expect(panes(phone).nth(2)).toHaveAttribute('data-focused', 'true');
+  await expect(panes(phone).nth(1)).toHaveAttribute('data-focused', 'false');
+});
+
 test("the Mac app's menu: nothing behind a dialog, and a key that is text stays text", async ({
   phone,
   daemon,
