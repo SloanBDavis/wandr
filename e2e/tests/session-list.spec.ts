@@ -61,8 +61,14 @@ test('the queue says whether it waits for the user', async ({ daemon }) => {
   expect(chat.info()['queueHeld']).toBe(false);
   chat.tell('chat.interrupt');
   await chat.turns(1);
-  await expect.poll(() => chat.info()['queueHeld']).toBe(true);
-  expect(chat.info()['status']).toBe('idle');
+  // Held from the stop on, so a push from before the turn ended may say so while the chat
+  // still runs: the chat comes to rest with its queue held, both in one push.
+  await expect
+    .poll(() => {
+      const info = chat.info();
+      return { status: info['status'], queueHeld: info['queueHeld'] };
+    })
+    .toEqual({ status: 'idle', queueHeld: true });
   chat.tell('chat.sendQueued');
   expect(await chat.turns(2)).toEqual(['interrupted', 'completed']);
   await expect.poll(() => chat.info()['queueHeld']).toBeUndefined();
