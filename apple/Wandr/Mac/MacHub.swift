@@ -3,6 +3,7 @@
   import CoreImage.CIFilterBuiltins
   import WandrCore
   import SwiftUI
+  import UserNotifications
 
   /// The Mac is the hub: wandr runs here, so the Mac app connects to it
   /// by itself (through the daemon's local control endpoint, no pairing
@@ -256,9 +257,27 @@
   }
 
   /// Quitting stops the wandr this app started: while chats are working, the app asks first.
-  final class MacAppDelegate: NSObject, NSApplicationDelegate {
+  /// Notifications show while the app is in front too, and a click opens its chat.
+  final class MacAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     /// The app's model, set at launch.
     static weak var model: AppModel?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+      // Before launch ends, so the click on a notification that opened the app reaches it.
+      UNUserNotificationCenter.current().delegate = self
+    }
+
+    /// AppModel already leaves out the chats on screen (`visibleSessions`).
+    nonisolated func userNotificationCenter(
+      _ center: UNUserNotificationCenter, willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+      [.banner, .sound, .list]
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+      let id = response.notification.request.content.userInfo["sessionId"] as? String
+      if let id { await MainActor.run { NotificationRouter.shared.open(id) } }
+    }
 
     /// True when no chat would stop, or the user said to go on.
     static func mayQuit(toUpdate: Bool = false) -> Bool {

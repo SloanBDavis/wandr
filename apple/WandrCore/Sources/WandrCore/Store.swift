@@ -76,6 +76,17 @@ public final class ChatState {
     return out
   }
 
+  /// What runs besides the agent's own step, nested ones included: sub-agents, and commands
+  /// left running in the background. In transcript order.
+  public var backgroundWork: [ToolItem] {
+    allItems.compactMap { item in
+      guard case .tool(let t) = item, t.status == .running else { return nil }
+      if t.name == "Task" { return t }
+      if case .command(_, _, _, let background) = t.detail, background == true { return t }
+      return nil
+    }
+  }
+
   /// How full the model's context is, as of the last turn that reported it.
   public var context: (tokens: Double, window: Double)? {
     for id in ids.reversed() {
@@ -440,6 +451,12 @@ public final class WandrClient {
   }
 
   public func interrupt(_ sessionId: String) { send(.chatInterrupt(sessionId: sessionId)) }
+
+  /// Stops one running item that is `stoppable` (a sub-agent, a background command); the turn
+  /// and the rest go on. Throws when it is not running or cannot be stopped alone.
+  public func stopTask(_ sessionId: String, itemId: String) async throws {
+    try await conn().rpcVoid(.chatStopTask(sessionId: sessionId, itemId: itemId))
+  }
 
   /// Takes a message back out of `SessionInfo.queued` before it goes out.
   public func unqueue(_ sessionId: String, itemId: String) { send(.chatUnqueue(sessionId: sessionId, itemId: itemId)) }

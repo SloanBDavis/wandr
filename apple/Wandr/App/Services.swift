@@ -151,6 +151,11 @@ final class Notifier {
     _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
   }
 
+  /// The user turned notifications off for this app in the system's settings.
+  func isDenied() async -> Bool {
+    await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .denied
+  }
+
   func post(_ e: AttentionTracker.Event) {
     let content = UNMutableNotificationContent()
     let s = e.session

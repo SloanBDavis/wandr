@@ -31,8 +31,11 @@ import { ask, inMacApp } from './shell';
 
 declare global {
   interface Window {
-    /** What the Mac app can do natively (its boot script): `browser` is the browser views' version. */
-    wandrNative?: { browser?: number };
+    /**
+     * What the Mac app can do natively (its boot script): `browser` is the browser views'
+     * version, `notifications` its own notifications' (lib/shell.ts).
+     */
+    wandrNative?: { browser?: number; notifications?: number };
     /** The Mac app reports its browser views' events here. */
     wandrBrowserEvent?: (event: unknown) => void;
   }

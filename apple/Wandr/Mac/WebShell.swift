@@ -43,6 +43,32 @@
     static let shellReload = Notification.Name("pc.shellReload")
     /// A menu item for one of the page's commands; the object is its name ("rename").
     static let shellCommand = Notification.Name("pc.shellCommand")
+    /// A chat to show in the page (a notification was clicked): `ShellRoute`.
+    static let shellOpenSession = Notification.Name("pc.shellOpenSession")
+  }
+
+  /// A chat the page is to show: a clicked notification's. The page there is opens it; with
+  /// the window closed, the next one opens with it.
+  @MainActor
+  enum ShellRoute {
+    private static var pending: String?
+
+    static func open(_ sessionId: String) {
+      pending = sessionId
+      NotificationCenter.default.post(name: .shellOpenSession, object: nil)
+    }
+
+    /// The chat waiting to be shown, once.
+    static func take() -> String? {
+      defer { pending = nil }
+      return pending
+    }
+
+    /// The page's address of a chat (packages/web/src/lib/nav.ts routeHash).
+    static func url(_ base: URL, _ sessionId: String) -> URL {
+      let id = sessionId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? sessionId
+      return URL(string: "#/s/\(id)", relativeTo: base)?.absoluteURL ?? base
+    }
   }
 
   struct WebShell: NSViewRepresentable {
@@ -89,7 +115,8 @@
         WKWebsiteDataTypeServiceWorkerRegistrations, WKWebsiteDataTypeFetchCache, WKWebsiteDataTypeDiskCache,
         WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeOfflineWebApplicationCache,
       ]
-      let url = creds.baseURL
+      // Opened for a clicked notification (the window was closed): at that chat.
+      let url = ShellRoute.take().map { ShellRoute.url(creds.baseURL, $0) } ?? creds.baseURL
       config.websiteDataStore.removeData(ofTypes: stale, modifiedSince: .distantPast) { [weak web] in
         web?.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
       }
@@ -107,7 +134,8 @@
     /// Runs before the page's own code: the pairing this app already has
     /// becomes the web app's (its `pc.creds`), and the page learns it is
     /// inside the Mac app (`html.mac-app`) and what the app does natively
-    /// (`wandrNative`: `browser`, the version of its browser views).
+    /// (`wandrNative`: `browser`, the version of its browser views; `notifications`, its own
+    /// notifications, set from the page's Settings).
     static func bootScript(_ creds: HostCredentials, local: Bool) -> String {
       let payload: [String: Any] = [
         "token": creds.token,
@@ -127,7 +155,7 @@
           } catch (e) {}
           window.__wandrShell = 'mac';
           window.__wandrLocal = \(local);
-          window.wandrNative = { browser: 1 };
+          window.wandrNative = { browser: 1, notifications: 1 };
           var mark = function () { document.documentElement.classList.add('mac-app'); };
           if (document.documentElement) mark();
           else new MutationObserver(function (_, o) {
@@ -177,6 +205,10 @@
               self?.run("if (window.wandrCommand) window.wandrCommand('\(name)'); else { \(fallback) }")
             }
           })
+        observers.append(
+          center.addObserver(forName: .shellOpenSession, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.openPending() }
+          })
       }
 
       func detach() {
@@ -184,6 +216,20 @@
         retry?.cancel()
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
+        // No page shows a chat now: every notification is worth showing.
+        MacAppDelegate.model?.visibleSessions = []
+      }
+
+      /// The clicked notification's chat, in the page: its address, which the page follows.
+      private func openPending() {
+        guard let id = ShellRoute.take() else { return }
+        guard let web, web.url != nil,
+          let data = try? JSONEncoder().encode(id), let literal = String(data: data, encoding: .utf8)
+        else {
+          web?.load(URLRequest(url: ShellRoute.url(base, id)))
+          return
+        }
+        run("location.hash = '#/s/' + encodeURIComponent(\(literal));")
       }
 
       private func run(_ js: String) {
@@ -293,8 +339,9 @@
       /// (`pairPhone`), the devices paired with this Mac's wandr (`devices`,
       /// `revokeDevice`), the app's updates (`update`, `checkForUpdates`, `installUpdate`,
       /// `setUpdateChannel`),
-      /// opening the app at login (`openAtLogin`, `setOpenAtLogin`), and the browser
-      /// panels' web views (`browser.*`, BrowserViews.swift).
+      /// opening the app at login (`openAtLogin`, `setOpenAtLogin`), the app's notifications
+      /// (`notifications`, `setNotifications`, and `shownSessions`: the chats on screen, which
+      /// need none), and the browser panels' web views (`browser.*`, BrowserViews.swift).
       func userContentController(
         _ controller: WKUserContentController, didReceive message: WKScriptMessage
       ) async -> (Any?, String?) {
@@ -366,10 +413,30 @@
           } catch {
             return (nil, error.localizedDescription)
           }
+        case "notifications":
+          return (await Self.notifications(), nil)
+        case "setNotifications":
+          guard let model = MacAppDelegate.model else { return (nil, "not ready") }
+          let on = body["on"] as? Bool == true
+          model.notificationsEnabled = on
+          // macOS asks the user the first time: answered with what they said.
+          if on { await Notifier.shared.requestAuthorization() }
+          return (await Self.notifications(), nil)
+        case "shownSessions":
+          let ids = (body["ids"] as? [Any])?.compactMap { $0 as? String } ?? []
+          MacAppDelegate.model?.visibleSessions = Set(ids)
+          return (true, nil)
         default:
           if type.hasPrefix("browser."), let browsers { return await browsers.handle(type, body) }
           return (nil, "unknown request \(type)")
         }
+      }
+
+      /// Whether the app notifies (its setting), and whether macOS lets it (`denied`: turned off
+      /// for wandr in System Settings > Notifications).
+      static func notifications() async -> [String: Any] {
+        let denied = await Notifier.shared.isDenied()
+        return ["on": MacAppDelegate.model?.notificationsEnabled == true, "denied": denied]
       }
 
       /// The app's version and where its updates are, for the page.

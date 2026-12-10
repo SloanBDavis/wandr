@@ -51,20 +51,41 @@ struct TerminalScreen: View {
 /// Connects one SwiftTerm view to the client.
 @MainActor @Observable
 final class TerminalBridge: TerminalSink {
-  @ObservationIgnored weak var view: TerminalView?
+  /// Set when SwiftUI makes the view, which can be after `attach`: what arrived before it
+  /// (on a fast link, the whole snapshot) waits in `early` and is fed to it then.
+  @ObservationIgnored weak var view: TerminalView? {
+    didSet {
+      guard let view, !early.isEmpty else { return }
+      let text = early
+      early = ""
+      view.feed(text: text)
+    }
+  }
+  @ObservationIgnored private var early = ""
   @ObservationIgnored private weak var client: WandrClient?
   @ObservationIgnored private var sessionId: String?
+  /// The size last sent to the daemon, and the view's own as it last reported it (sent or not).
   @ObservationIgnored private var lastSize: (Int, Int)?
+  @ObservationIgnored private var viewSize: (Int, Int)?
   var exitCode: Int?? = nil
 
   func attach(client: WandrClient, sessionId: String) {
     self.client = client
     self.sessionId = sessionId
     client.attachTerminal(sessionId, self)
+    // Back on this screen with the view kept: it reports no new size, so its size is sent
+    // again (another device or pane may have resized the terminal meanwhile).
+    if let size = viewSize { resized(cols: size.0, rows: size.1) }
   }
 
   func detach() {
     if let client, let sessionId { client.detachTerminal(sessionId, self) }
+    lastSize = nil
+  }
+
+  /// Into the view, or kept for it while there is none yet.
+  private func feed(_ text: String) {
+    if let view { view.feed(text: text) } else { early += text }
   }
 
   func send(_ s: String) {
@@ -73,7 +94,9 @@ final class TerminalBridge: TerminalSink {
   }
 
   func resized(cols: Int, rows: Int) {
-    guard cols > 0, rows > 0, let client, let sessionId else { return }
+    guard cols > 0, rows > 0 else { return }
+    viewSize = (cols, rows)
+    guard let client, let sessionId else { return }
     if let l = lastSize, l == (cols, rows) { return }
     lastSize = (cols, rows)
     client.terminalResize(sessionId, cols: cols, rows: rows)
@@ -81,16 +104,18 @@ final class TerminalBridge: TerminalSink {
 
   // TerminalSink
   func terminalSnapshot(data: String, cols: Int, rows: Int) {
-    // Full reset (RIS), then the screen and scrollback as the daemon has them.
-    view?.feed(text: "\u{1b}c" + data)
+    // Full reset (RIS), then the screen and scrollback as the daemon has them; it replaces
+    // whatever still waited for the view.
+    early = ""
+    feed("\u{1b}c" + data)
     exitCode = nil
   }
 
-  func terminalData(_ data: String) { view?.feed(text: data) }
+  func terminalData(_ data: String) { feed(data) }
 
   func terminalExit(code: Int?) {
     exitCode = .some(code)
-    view?.feed(text: "\r\n\u{1b}[2m[process exited\(code.map { " with code \($0)" } ?? "")]\u{1b}[0m\r\n")
+    feed("\r\n\u{1b}[2m[process exited\(code.map { " with code \($0)" } ?? "")]\u{1b}[0m\r\n")
   }
 }
 

@@ -126,6 +126,48 @@ struct ChatTests {
     }
   }
 
+  @Test("a sub-agent and a background command each stop alone, the other keeps running")
+  func stopOneTask() async throws {
+    try await withDaemon { d in
+      let (client, _, _) = try await pairAndConnect(d)
+      let s = try await client.createSession(CreateSessionParams(kind: .agent, agent: "claude", cwd: d.folder("helpers")))
+      client.subscribe(s.id)
+      let chat = client.chat(s.id)
+      try await waitUntil("snapshot") { chat.loaded }
+      await client.sendChat(s.id, text: "helpers at work")
+      /// The latest state of the tool call whose input has this description.
+      func tool(_ description: String) -> ToolItem? {
+        chat.allItems.compactMap { if case .tool(let t) = $0, t.input?["description"]?.stringValue == description { t } else { nil } }.last
+      }
+      try await waitUntil("both stoppable") { tool("Watch the logs")?.canStop == true && tool("Watch the sources")?.canStop == true }
+      // What the running strip and the composer's Stop warning count: both helpers.
+      let agent = try #require(tool("Watch the logs"))
+      let command = try #require(tool("Watch the sources"))
+      try await waitUntil("both in the background") { Set(chat.backgroundWork.map(\.id)) == [agent.id, command.id] }
+
+      await #expect(throws: (any Error).self) { try await client.stopTask(s.id, itemId: "nothing-here") }
+      try await client.stopTask(s.id, itemId: agent.id)
+      try await waitUntil("the sub-agent stopped") { tool("Watch the logs")?.status != .running }
+      #expect(tool("Watch the sources")?.status == .running)
+      try await client.stopTask(s.id, itemId: command.id)
+      try await waitUntil("the command stopped") { tool("Watch the sources")?.status != .running }
+      #expect(chat.backgroundWork.isEmpty)
+
+      // A command's output as the app shows it: colors kept as runs, other escapes dropped,
+      // a carriage return overwriting the line (a progress bar ends as its last frame).
+      let runs = Ansi.runs("\u{1b}[1;31mfail\u{1b}[0m ok")
+      #expect(runs.map(\.text) == ["fail", " ok"])
+      #expect(runs.first?.style.foreground == .palette(1) && runs.first?.style.bold == true)
+      #expect(runs.last?.style == .plain)
+      #expect(Ansi.plain("\u{1b}]0;title\u{7}10%\r 50%\r100%\n") == "100%\n")
+      let colored = Ansi.runs("\u{1b}[38;5;208mx\u{1b}[48:2::0:128:255my")
+      #expect(colored.first?.style.foreground == .palette(208))
+      #expect(colored.last?.style.background == .rgb(0, 128, 255) && colored.last?.style.foreground == .palette(208))
+      #expect(Ansi.rgb(palette: 196) == 0xFF0000)
+      client.stop()
+    }
+  }
+
   @Test("a question card is answered with an option")
   func question() async throws {
     try await withDaemon { d in

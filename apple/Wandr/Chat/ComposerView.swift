@@ -29,7 +29,15 @@ struct ComposerView: View {
   /// Mac, wandr on this Mac: the system's folder chooser.
   @State private var chooseLocalFolder = false
   @State private var sending = false
+  /// A Stop that would take background work down too, waiting for the user's yes.
+  @State private var stopAll: StopAll?
   @FocusState private var focused: Bool
+
+  struct StopAll: Identifiable {
+    let id = UUID()
+    let sessionId: String
+    let message: String
+  }
 
   private var session: SessionInfo? {
     if case .session(let s) = mode { return model.client.session(s.id) ?? s }
@@ -48,7 +56,7 @@ struct ComposerView: View {
         }
       }
       if let s = session, let queued = s.queued, !queued.isEmpty {
-        QueuedMessages(queued: queued, held: s.status == .idle || s.status == .error) { m in
+        QueuedMessages(queued: queued, held: s.isQueueHeld) { m in
           model.client.unqueue(s.id, itemId: m.id)
           if text.isEmpty { text = m.text }
         } sendNow: {
@@ -123,6 +131,17 @@ struct ComposerView: View {
       .fileDialogDefaultDirectory(URL(fileURLWithPath: model.draft.cwd, isDirectory: true))
       .fileDialogConfirmationLabel("Use Folder")
     #endif
+    .alert(
+      "Stop everything?",
+      isPresented: Binding(get: { stopAll != nil }, set: { if !$0 { stopAll = nil } }),
+      presenting: stopAll
+    ) { a in
+      Button("Stop all", role: .destructive) { interrupt(a.sessionId) }
+        .accessibilityIdentifier("stop-all-dialog-confirm")
+      Button("Keep running", role: .cancel) {}
+    } message: { a in
+      Text(a.message)
+    }
   }
 
   private var placeholder: String {
@@ -136,8 +155,7 @@ struct ComposerView: View {
   private var sendButton: some View {
     if let s = session, s.status == .running, !canSend {
       Button {
-        model.client.interrupt(s.id)
-        Haptics.play(.deny)
+        stop(s)
       } label: {
         Image(systemName: "stop.fill")
           .font(.footnote.weight(.bold))
@@ -165,6 +183,40 @@ struct ComposerView: View {
       .accessibilityLabel("Send")
       .accessibilityIdentifier("composer-send")
     }
+  }
+
+  /// An agent that cannot stop its turn alone takes its background work down with it: say so first.
+  private func stop(_ s: SessionInfo) {
+    let info = Agents.find(model.client.host, s.agent ?? "claude")
+    let work = info?.stopsBackground == true ? model.client.chat(s.id).backgroundWork : []
+    guard !work.isEmpty else { return interrupt(s.id) }
+    stopAll = StopAll(
+      sessionId: s.id,
+      message: Self.stopMessage(
+        name: info?.shortName ?? info?.name ?? "The agent", work: work, queued: s.queued?.isEmpty == false,
+        afterStep: info?.stepMessages == true))
+  }
+
+  private func interrupt(_ sessionId: String) {
+    model.client.interrupt(sessionId)
+    Haptics.play(.deny)
+  }
+
+  /// What such a Stop takes down, and what to do instead (the web app's words).
+  static func stopMessage(name: String, work: [ToolItem], queued: Bool, afterStep: Bool) -> String {
+    let what = "\(name) stops everything at once: \(workWords(work)) running in the background will stop too."
+    guard afterStep else { return what }
+    return "\(what) \(queued ? "Your queued message" : "A message") goes out after this step without stopping anything."
+  }
+
+  /// "2 sub-agents and a command".
+  static func workWords(_ work: [ToolItem]) -> String {
+    let count = { (n: Int, one: String) in n == 1 ? "a \(one)" : "\(n) \(one)s" }
+    let agents = work.filter { $0.name == "Task" }.count
+    let commands = work.count - agents
+    return [agents > 0 ? count(agents, "sub-agent") : "", commands > 0 ? count(commands, "command") : ""]
+      .filter { !$0.isEmpty }
+      .joined(separator: " and ")
   }
 
   // MARK: pickers
