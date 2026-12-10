@@ -90,20 +90,35 @@ test('demo mode: the main flows render without errors', async ({ newPhone }) => 
   await expect(phone.testId('screen-pair')).toBeVisible();
 });
 
-test('demo mode: archive, undo and a first message', async ({ newPhone }) => {
+test('demo mode: archive, undo and a first message', async ({ newPhone }, testInfo) => {
   const phone = await newPhone();
-  await phone.page.goto('/?demo=1');
-  await openSidebar(phone);
-  await row(phone, 'demo-notes').click({ button: 'right' });
-  await phone.testId('row-menu').getByTestId('menu-archive').click();
-  await expect(row(phone, 'demo-notes')).toHaveCount(0);
-  await phone.testId('toast-undo').click();
-  await expect(row(phone, 'demo-notes')).toBeVisible();
-  await phone.page.keyboard.press('Escape');
-  await phone.testId('composer-input').fill('Add a dark mode toggle');
-  await phone.testId('composer-send').click();
-  await expect(phone.testId('screen-chat')).toHaveAttribute('data-session-id', /.+/);
-  await expect(phone.testId('chat-item-turn')).toHaveCount(1, { timeout: 20_000 });
+  // TEMPORARY: a trace when it fails, for a failure seen in CI only.
+  const tracing = phone.page.context().tracing;
+  await tracing.start({ screenshots: true, snapshots: true });
+  try {
+    await phone.page.goto('/?demo=1');
+    await openSidebar(phone);
+    await row(phone, 'demo-notes').click({ button: 'right' });
+    await phone.testId('row-menu').getByTestId('menu-archive').click();
+    await expect(row(phone, 'demo-notes')).toHaveCount(0);
+    await phone.testId('toast-undo').click();
+    await expect(row(phone, 'demo-notes')).toBeVisible();
+    const focus = await phone.page.evaluate(() => document.activeElement?.outerHTML.slice(0, 200));
+    await phone.page.keyboard.press('Escape');
+    // The drawer closes, and the message box behind it takes the text.
+    await expect(phone.testId('shell'), `Escape left the chats open (focus: ${focus})`).toHaveAttribute(
+      'data-drawer',
+      'closed',
+    );
+    await phone.testId('composer-input').fill('Add a dark mode toggle');
+    await phone.testId('composer-send').click();
+    await expect(phone.testId('screen-chat')).toHaveAttribute('data-session-id', /.+/);
+    await expect(phone.testId('chat-item-turn')).toHaveCount(1, { timeout: 20_000 });
+    await tracing.stop();
+  } catch (err) {
+    await tracing.stop({ path: testInfo.outputPath('trace.zip') });
+    throw err;
+  }
 });
 
 test('demo mode: a very long transcript stays usable', async ({ newPhone }) => {
