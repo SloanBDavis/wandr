@@ -12,6 +12,10 @@
  *       { "agents": [ { "id": "my-agent", "name": "My Agent",
  *                       "command": "my-agent", "args": ["--acp"],
  *                       "env": { "KEY": "value" }, "disabled": false } ] }
+ *     An entry may also set `monogram`, `shortName`, `loginArgs`,
+ *     `errorReplyPrefix`, `artifactRoots`, `promptsAnytime`, `stopsBackground`
+ *     and `ptyTerminals` (see AcpAgentConfig); an agent can say some of these of
+ *     itself too (agentCapabilities._meta.wandr, docs/mods.md).
  *     A bare array works too. An entry with a preset's id overrides that
  *     preset (e.g. to change its command or add env, or `disabled: true` to
  *     hide it). Read once at daemon start.
@@ -43,6 +47,8 @@ export interface AcpAgentConfig {
   source: 'builtin' | 'config' | 'mod';
   /** Two letters for its glyph when the id's first two read badly ("Oc" for OpenCode). */
   monogram?: string;
+  /** A shorter name where space is tight (AgentInfo.shortName). */
+  shortName?: string;
   /** Arguments of the agent's terminal sign-in, for the "log in first" notice when it advertises none. */
   loginArgs?: string[];
   /**
@@ -58,6 +64,12 @@ export interface AcpAgentConfig {
    * the chat.
    */
   artifactRoots?: string[];
+  /**
+   * The commands it runs through ACP's terminal/create get a pseudo-terminal instead of
+   * pipes (acp/client.ts): for an agent whose commands want a TTY. One terminal can also
+   * ask for one with `_meta.wandr.pty`.
+   */
+  ptyTerminals?: boolean;
   /** Its own conversation store, for "All chats" text search (see HarnessHistory). */
   history?: () => HarnessHistory;
   /**
@@ -247,8 +259,69 @@ export function parseAgentEntry(e: unknown): AgentEntry | string {
     entry.versionArgs = arr(e['versionArgs']).filter((a): a is string => typeof a === 'string');
   const monogram = str(e['monogram'])?.trim();
   if (monogram !== undefined && /^\S{1,2}$/u.test(monogram)) entry.monogram = monogram;
+  const shortName = str(e['shortName'])?.trim();
+  if (shortName) entry.shortName = shortName.slice(0, 24);
+  const loginArgs = strings(e['loginArgs']);
+  if (loginArgs !== undefined) entry.loginArgs = loginArgs;
+  const errorReplyPrefix = str(e['errorReplyPrefix'])?.trim();
+  if (errorReplyPrefix) entry.errorReplyPrefix = errorReplyPrefix.slice(0, 200);
+  const roots = strings(e['artifactRoots'])?.filter(artifactRoot);
+  if (roots !== undefined && roots.length > 0) entry.artifactRoots = roots;
+  for (const flag of ['promptsAnytime', 'stopsBackground', 'ptyTerminals'] as const) {
+    const v = e[flag];
+    if (typeof v === 'boolean') entry[flag] = v;
+  }
   if (e['disabled'] === true) entry.disabled = true;
   return entry;
+}
+
+function strings(v: unknown): string[] | undefined {
+  return Array.isArray(v) ? arr(v).filter((a): a is string => typeof a === 'string') : undefined;
+}
+
+/** A folder it saves artifacts to: absolute or `~/...`, and not the whole disk or home. */
+function artifactRoot(f: string): boolean {
+  if (!f.startsWith('/') && !f.startsWith('~/')) return false;
+  const full = expandHome(f).replace(/\/+$/, '');
+  return full !== '' && full !== homedir().replace(/\/+$/, '');
+}
+
+/**
+ * What an agents.json or mod entry sets of an agent besides its launch line, ready for
+ * AcpAgentConfig; `base`'s values (a preset's) for what it leaves out.
+ */
+export function entryTraits(
+  u: AgentEntry,
+  base?: AcpAgentConfig,
+): Pick<
+  AcpAgentConfig,
+  | 'monogram'
+  | 'shortName'
+  | 'loginArgs'
+  | 'errorReplyPrefix'
+  | 'artifactRoots'
+  | 'promptsAnytime'
+  | 'stopsBackground'
+  | 'ptyTerminals'
+> {
+  const monogram = u.monogram ?? base?.monogram;
+  const shortName = u.shortName ?? base?.shortName;
+  const loginArgs = u.loginArgs ?? base?.loginArgs;
+  const errorReplyPrefix = u.errorReplyPrefix ?? base?.errorReplyPrefix;
+  const artifactRoots = u.artifactRoots?.map(expandHome) ?? base?.artifactRoots;
+  const promptsAnytime = u.promptsAnytime ?? base?.promptsAnytime;
+  const stopsBackground = u.stopsBackground ?? base?.stopsBackground;
+  const ptyTerminals = u.ptyTerminals ?? base?.ptyTerminals;
+  return {
+    ...(monogram === undefined ? {} : { monogram }),
+    ...(shortName === undefined ? {} : { shortName }),
+    ...(loginArgs === undefined ? {} : { loginArgs: [...loginArgs] }),
+    ...(errorReplyPrefix === undefined ? {} : { errorReplyPrefix }),
+    ...(artifactRoots === undefined ? {} : { artifactRoots: [...artifactRoots] }),
+    ...(promptsAnytime === true ? { promptsAnytime: true } : {}),
+    ...(stopsBackground === true ? { stopsBackground: true } : {}),
+    ...(ptyTerminals === true ? { ptyTerminals: true } : {}),
+  };
 }
 
 function readUserEntries(file: string, reserved: ReadonlySet<string>): AgentEntry[] {
@@ -347,13 +420,8 @@ export function loadAcpAgents(
       env: { ...base?.env, ...u.env },
       versionArgs: u.versionArgs === undefined ? (base?.versionArgs ?? ['--version']) : u.versionArgs,
       source: 'config',
-      ...(base?.loginArgs ? { loginArgs: base.loginArgs } : {}),
-      ...(base?.monogram === undefined ? {} : { monogram: base.monogram }),
-      ...(base?.errorReplyPrefix === undefined ? {} : { errorReplyPrefix: base.errorReplyPrefix }),
-      ...(base?.artifactRoots === undefined ? {} : { artifactRoots: base.artifactRoots }),
+      ...entryTraits(u, base),
       ...(base?.history === undefined ? {} : { history: base.history }),
-      ...(base?.promptsAnytime === true ? { promptsAnytime: true } : {}),
-      ...(base?.stopsBackground === true ? { stopsBackground: true } : {}),
       ...(base?.formerIds === undefined ? {} : { formerIds: base.formerIds }),
       ...(base?.xai === true ? { xai: true } : {}),
       // Its own launch line has no shared host to join.

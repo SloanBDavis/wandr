@@ -164,7 +164,29 @@ export function xaiToolView(
     const text = pick(i, 'message', 'prompt', 'content', 'text') ?? '';
     return { name: 'Message', title: oneLine(text || 'Message to a sub-agent', 80) };
   }
+  const code = codeRun(name, input);
+  if (code !== undefined) {
+    const first = code.code.split('\n').find((l) => l.trim() !== '') ?? 'Run code';
+    return {
+      name: 'Bash',
+      title: oneLine(first, 80),
+      detail: { type: 'command', command: code.code, ...(code.background ? { background: true } : {}) },
+    };
+  }
   return undefined;
+}
+
+const CODE_NAMES = new Set(['executecode', 'runcode', 'codeexecution', 'codeinterpreter']);
+
+/** Its `Execute code` tool (`{code, background}`): the code it runs, and whether it is left running. */
+function codeRun(
+  name: string | undefined,
+  input: unknown,
+): { code: string; background: boolean } | undefined {
+  const i = rec(input);
+  const code = pick(i, 'code', 'source');
+  if (!CODE_NAMES.has(norm(name)) || code === undefined) return undefined;
+  return { code, background: i.background === true || i.run_in_background === true };
 }
 
 // ------------------------------------------------------------- sub-agents
@@ -214,6 +236,7 @@ export function startedInBackground(input: unknown, text: string): boolean {
   const i = rec(input);
   return (
     i.run_in_background === true ||
+    i.background === true ||
     i.is_background === true ||
     /\b(?:started|running|runs|continues|launched) in (?:the )?background\b|\bbackgrounded\b/i.test(text)
   );
