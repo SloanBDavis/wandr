@@ -41,6 +41,37 @@ export function truncateOutput(text: string, limit = OUTPUT_LIMIT): { output: st
   };
 }
 
+/**
+ * Output that arrives in pieces (a command's stdout as it runs), kept in bounded memory: its
+ * `view()` is what truncateOutput would make of the whole text. Truncating the shown output
+ * again with each piece would nest the "characters omitted" banners.
+ */
+export class OutputBuffer {
+  private head = '';
+  private tail = '';
+  private total = 0;
+
+  constructor(private readonly limit = OUTPUT_LIMIT) {}
+
+  append(piece: string): void {
+    this.total += piece.length;
+    const headMax = Math.floor(this.limit * 0.4);
+    let rest = piece;
+    if (this.head.length < headMax) {
+      const take = headMax - this.head.length;
+      this.head += rest.slice(0, take);
+      rest = rest.slice(take);
+    }
+    if (rest) this.tail = (this.tail + rest).slice(-(this.limit - headMax));
+  }
+
+  view(): { output: string; truncated: boolean } {
+    if (this.total <= this.limit) return { output: this.head + this.tail, truncated: false };
+    const omitted = this.total - this.head.length - this.tail.length;
+    return { output: `${this.head}\n… [${omitted} characters omitted] …\n${this.tail}`, truncated: true };
+  }
+}
+
 /** One line, at most `max` characters. */
 export function oneLine(text: string, max = 80): string {
   const first = text.trim().split('\n')[0] ?? '';
