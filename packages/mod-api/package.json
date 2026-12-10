@@ -1,6 +1,6 @@
 {
   "name": "@wandr/mod-api",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Types of the wandr mod API (docs/mods.md).",
   "license": "MIT",
   "type": "module",

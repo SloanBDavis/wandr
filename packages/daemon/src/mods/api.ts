@@ -16,26 +16,35 @@ import { buildV1 } from './v1/api.ts';
  * embeds that file as text (for `wandr mod new`), and the two imports of one
  * file must not meet in the bundle.
  */
-export const API_V1: typeof MOD_API_VERSION = '1.1.0';
+export const API_V1: typeof MOD_API_VERSION = '1.2.0';
 
 interface ApiVersion {
-  /** Its newest version, e.g. "1.1.0". */
+  /** Its newest version, e.g. "1.2.0". */
   version: string;
-  build(r: ModRegistrar, version: string): unknown;
+  /**
+   * The earlier versions of the same major, which it still is: a major only grows. A
+   * mod whose range stops short of the newest ("~1.1") gets the newest it accepts.
+   */
+  earlier: readonly string[];
+  build: (r: ModRegistrar, version: string) => unknown;
 }
 
-const APIS: readonly ApiVersion[] = [{ version: API_V1, build: buildV1 }];
+const APIS: readonly ApiVersion[] = [{ version: API_V1, earlier: ['1.0.0', '1.1.0'], build: buildV1 }];
 
-/** "1.1.0" (or "1.1.0, 2.0.0"): what this wandr gives, for messages. */
+/** "1.2.0" (or "1.2.0, 2.0.0"): what this wandr gives, for messages. */
 export const SUPPORTED_API = APIS.map((a) => a.version).join(', ');
 
+const fits = (version: string, range: string): boolean => {
+  try {
+    return Bun.semver.satisfies(version, range);
+  } catch {
+    return false;
+  }
+};
+
 /** The API version to give a mod whose `api` range is `range`, or undefined when none fits. */
-export function apiFor(range: string): ApiVersion | undefined {
-  return APIS.filter((a) => {
-    try {
-      return Bun.semver.satisfies(a.version, range);
-    } catch {
-      return false;
-    }
-  }).toSorted((a, b) => Bun.semver.order(b.version, a.version))[0];
+export function apiFor(range: string): { version: string; build: ApiVersion['build'] } | undefined {
+  return APIS.flatMap((a) =>
+    [a.version, ...a.earlier].filter((v) => fits(v, range)).map((version) => ({ version, build: a.build })),
+  ).toSorted((a, b) => Bun.semver.order(b.version, a.version))[0];
 }

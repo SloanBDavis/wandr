@@ -65,6 +65,9 @@ export interface ChatRef {
   chatId: string;
   agent: string;
   cwd: string;
+  /** As of the call. */
+  status: SessionInfo['status'];
+  model?: string;
 }
 
 /** What a mod's slash command made of a message (mods/host.ts). */

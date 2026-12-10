@@ -1,8 +1,9 @@
 import { signal } from '@preact/signals';
-import type { ChatInfo } from '@wandr/mod-api';
-import { DEFAULT_AGENT, type ModPaneRef, type SessionInfo } from '@wandr/protocol';
+import type { ChatInfo, ToolImage, ToolView } from '@wandr/mod-api';
+import { DEFAULT_AGENT, type ModPaneRef, type SessionInfo, type ToolItem } from '@wandr/protocol';
 import type { ComponentType } from 'preact';
 import { client } from './client';
+import { picUrl, picsOf, type Pic } from './images';
 import { host } from './state';
 
 /**
@@ -98,13 +99,57 @@ export const rendererOf = (tool: string): RendererEntry | undefined =>
 /** A mod's name, from the computer's list (its id when it is not there). */
 export const modName = (id: string): string => host.value?.mods?.find((m) => m.id === id)?.name ?? id;
 
-/** A chat, as a mod's component gets it. */
+/** A chat, as a mod's component gets it: drawn again when it changes, so `status` is live. */
 export const chatInfo = (s: SessionInfo): ChatInfo => ({
   chatId: s.id,
   agent: s.agent ?? DEFAULT_AGENT,
   cwd: s.cwd,
   title: s.title,
+  status: s.status,
+  ...(s.model === undefined ? {} : { model: s.model }),
 });
+
+/** The app's own image behind a mod's `ToolImage` (for `ui.Images`). */
+const toolPics = new WeakMap<ToolImage, Pic>();
+
+export const picOf = (image: ToolImage): Pic | undefined => toolPics.get(image);
+
+/** A tool call, as a mod's `renderTool` component gets it. */
+export function toolView(t: ToolItem, chatId: string): ToolView {
+  const images = picsOf(chatId, t.images).map((pic): ToolImage => {
+    const ref = pic.ref;
+    const image: ToolImage = {
+      id: ref?.id ?? pic.key,
+      mediaType: ref?.mediaType ?? '',
+      url: (width?: number) => picUrl(pic, width),
+    };
+    if (ref?.name !== undefined) image.name = ref.name;
+    if (ref?.width !== undefined) image.width = ref.width;
+    if (ref?.height !== undefined) image.height = ref.height;
+    toolPics.set(image, pic);
+    return image;
+  });
+  const stoppable = t.status === 'running' && t.stoppable === true;
+  return {
+    id: t.id,
+    name: t.name,
+    title: t.title,
+    input: t.input,
+    ...(t.output === undefined ? {} : { output: t.output }),
+    ...(t.outputTruncated === true ? { outputTruncated: true } : {}),
+    status: t.status,
+    chatId,
+    ...(t.detail === undefined ? {} : { detail: t.detail }),
+    ...(t.parentId === undefined ? {} : { parentId: t.parentId }),
+    background: t.detail?.type === 'command' && t.detail.background === true,
+    stoppable,
+    images,
+    stop: async () => {
+      if (!stoppable) throw new Error('This cannot be stopped on its own.');
+      await client.rpc({ t: 'chat.stopTask', sessionId: chatId, itemId: t.id });
+    },
+  };
+}
 
 /** What a pane session is, for a subtitle: its pane's name, or its mod's. */
 export function paneLabel(s: Pick<SessionInfo, 'pane'>): string {
