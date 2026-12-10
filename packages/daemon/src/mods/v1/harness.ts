@@ -6,10 +6,14 @@
  *
  * A turn: `send` starts it (the chat is running), and it ends when the
  * harness's `send` settles or it calls `emit.done()`; the kit then closes
- * what is still open and adds the turn's end. Questions and approvals the
- * turn still waits on are cancelled when it is stopped or ends.
+ * what is still open (streaming text, tool calls and sub-agents, apart from
+ * commands left running in the background) and adds the turn's end. Questions
+ * and approvals the turn still waits on are cancelled when it is stopped or
+ * ends. A harness with `steer` takes messages in the middle of a turn: the
+ * turn that runs ends there, and the rest of the work is the new message's.
  */
 import type {
+  AgentEmitter,
   Harness,
   HarnessAttachment,
   HarnessEmitter,
@@ -17,27 +21,47 @@ import type {
   McpServer as ModMcpServer,
   PermissionAsk,
   Question,
+  SubagentCall,
+  SubagentHandle,
   ToolCall,
   ToolHandle,
 } from '@wandr/mod-api';
-import type { ChatItem, ModelOption, PermissionDecision, ToolDetail, ToolStatus } from '@wandr/protocol';
+import type {
+  ChatItem,
+  EffortOption,
+  ImageRef,
+  ModelOption,
+  PermissionDecision,
+  PermissionMode,
+  ResumableSession,
+  SlashCommand,
+  ToolDetail,
+  ToolItem,
+  ToolStatus,
+  TurnItem,
+} from '@wandr/protocol';
+import { DOCUMENT_LIMIT, documentTitle } from '../../agents/acp/map.ts';
+import { truncateOutput } from '../../agents/shared/common.ts';
+import { countPatch, unifiedDiff } from '../../agents/shared/diff.ts';
 import type {
   AgentAdapter,
   AgentAttachment,
   AgentEvents,
   AgentSession,
   AgentStartOptions,
+  ProcessRoot,
 } from '../../agents/types.ts';
 import { randomId } from '../../util/files.ts';
 import { isRecord } from '../../util/guards.ts';
 import type { ModRegistrar } from '../types.ts';
 
-/** A tool's output is cut to this many characters. */
-const MAX_OUTPUT = 32_000;
 /** After a stop, how long the harness's `send` may take to return before the turn is ended for it. */
 const STOP_GRACE_MS = 3000;
-/** How long `dispose` and `interrupt` may take. */
+/** How long `dispose`, `interrupt`, a setting, `stop` and `history` may take. */
 const CALL_LIMIT_MS = 5000;
+const MODES: readonly PermissionMode[] = ['default', 'acceptEdits', 'plan', 'auto', 'bypassPermissions'];
+const TODO_STATES = ['pending', 'in_progress', 'completed'] as const;
+const COMMAND_NAME = /^[\w][\w:.-]{0,63}$/;
 
 const describe = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
@@ -51,6 +75,12 @@ const strOf = (v: unknown): string | undefined => (typeof v === 'string' ? v : u
 const textOf = (v: unknown): string =>
   typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : '';
 const listOf = (v: unknown): unknown[] => (Array.isArray(v) ? (v as unknown[]) : []);
+/** A number that can be shown: finite, not negative. */
+const countOf = (v: unknown): number | undefined =>
+  typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
+const intOf = (v: unknown): number | undefined =>
+  typeof v === 'number' && Number.isSafeInteger(v) ? v : undefined;
+const modeOf = (v: unknown): PermissionMode | undefined => MODES.find((m) => m === v);
 
 type QuestionItem = Extract<ChatItem, { kind: 'question' }>['questions'][number];
 
@@ -73,24 +103,160 @@ function questionOf(q: Record<string, unknown>): QuestionItem {
   return out;
 }
 
-/** Runs `fn` with a time limit; its failure (or lateness) is reported, never thrown. */
-async function bounded(fn: () => unknown, onError: (err: unknown) => void): Promise<void> {
+/** Runs `fn` with a time limit: its value, or its failure (or lateness) thrown. */
+async function limited<T>(fn: () => T | Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await Promise.race([
+    return await Promise.race([
       Promise.resolve().then(fn),
-      new Promise((_, reject) => {
+      new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error('it took too long')), CALL_LIMIT_MS);
       }),
     ]);
-  } catch (err) {
-    onError(err);
   } finally {
     clearTimeout(timer);
   }
 }
 
-function detailOf(name: string, input: unknown): ToolDetail | undefined {
+/** `limited`, with its failure reported, never thrown: undefined then. */
+async function bounded<T>(fn: () => T | Promise<T>, onError: (err: unknown) => void): Promise<T | undefined> {
+  try {
+    return await limited(fn);
+  } catch (err) {
+    onError(err);
+    return undefined;
+  }
+}
+
+function effortsOf(v: unknown): EffortOption[] {
+  return listOf(v)
+    .map(rec)
+    .flatMap((e) => {
+      const id = strOf(e['id']);
+      if (id === undefined || id === '') return [];
+      const name = strOf(e['name']);
+      const description = strOf(e['description']);
+      return [
+        {
+          id,
+          ...(name === undefined ? {} : { name }),
+          ...(description === undefined ? {} : { description }),
+        },
+      ];
+    });
+}
+
+/** A harness's models, checked, as the app lists them. */
+function modelsOf(v: unknown): ModelOption[] {
+  return listOf(v)
+    .map(rec)
+    .flatMap((m) => {
+      const id = strOf(m['id']);
+      if (id === undefined || id === '') return [];
+      const name = strOf(m['name']);
+      const description = strOf(m['description']);
+      const efforts = effortsOf(m['efforts']);
+      const defaultEffort = strOf(m['defaultEffort']);
+      const sizes = listOf(m['contextSizes']).flatMap((n) => {
+        const size = intOf(n);
+        return size !== undefined && size > 0 ? [size] : [];
+      });
+      const defaultSize = intOf(m['defaultContextSize']);
+      const option: ModelOption = {
+        id,
+        ...(name === undefined ? {} : { name }),
+        ...(description === undefined ? {} : { description }),
+        ...(m['default'] === true ? { isDefault: true } : {}),
+        ...(efforts.length > 0 ? { efforts } : {}),
+        ...(defaultEffort === undefined ? {} : { defaultEffort }),
+        ...(sizes.length > 0 ? { contextSizes: sizes } : {}),
+        ...(defaultSize !== undefined && defaultSize > 0 ? { defaultContextSize: defaultSize } : {}),
+        ...(m['fast'] === true ? { fast: true } : {}),
+      };
+      return [option];
+    });
+}
+
+/** A tool call's detail as a harness gave it (`ToolCallDetail`), checked, as the app shows it. */
+function detailFrom(raw: unknown): ToolDetail | undefined {
+  const d = rec(raw);
+  const path = strOf(d['path']);
+  switch (d['type']) {
+    case 'command': {
+      const command = strOf(d['command']);
+      if (command === undefined) return undefined;
+      const cwd = strOf(d['cwd']);
+      const exitCode = intOf(d['exitCode']);
+      return {
+        type: 'command',
+        command,
+        ...(cwd === undefined ? {} : { cwd }),
+        ...(exitCode === undefined ? {} : { exitCode }),
+        ...(d['background'] === true ? { background: true } : {}),
+      };
+    }
+    case 'diff': {
+      if (path === undefined) return undefined;
+      const patch = strOf(d['patch']);
+      if (patch !== undefined) return { type: 'diff', path, patch, ...countPatch(patch) };
+      const after = strOf(d['after']);
+      if (after === undefined) return undefined;
+      const before = strOf(d['before']) ?? '';
+      return { type: 'diff', path, ...unifiedDiff(before, after, path, { isNew: before === '' }) };
+    }
+    case 'file': {
+      if (path === undefined) return undefined;
+      const content = strOf(d['content']);
+      return {
+        type: 'file',
+        path,
+        ...(content === undefined ? {} : { content: truncateOutput(content).output }),
+      };
+    }
+    case 'todos':
+      return {
+        type: 'todos',
+        todos: listOf(d['todos'])
+          .map(rec)
+          .flatMap((t) => {
+            const status = TODO_STATES.find((s) => s === t['status']);
+            const text = textOf(t['text']);
+            return text === '' || status === undefined ? [] : [{ text, status }];
+          }),
+      };
+    case 'search': {
+      const query = strOf(d['query']);
+      if (query === undefined) return undefined;
+      return { type: 'search', query, ...(path === undefined ? {} : { path }) };
+    }
+    case 'url': {
+      const url = strOf(d['url']);
+      return url === undefined ? undefined : { type: 'url', url };
+    }
+    case 'document': {
+      if (path === undefined) return undefined;
+      const text = strOf(d['text']);
+      const summary = strOf(d['summary']);
+      return {
+        type: 'document',
+        path,
+        title: strOf(d['title']) ?? documentTitle(path, text),
+        ...(summary === undefined ? {} : { summary }),
+        ...(text === undefined
+          ? {}
+          : text.length > DOCUMENT_LIMIT
+            ? { text: text.slice(0, DOCUMENT_LIMIT), textTruncated: true }
+            : { text }),
+        ...(d['requestFeedback'] === true ? { requestFeedback: true } : {}),
+      };
+    }
+    default:
+      return undefined;
+  }
+}
+
+/** What API 1.0 shows natively without a detail: a Bash command, a file read or written. */
+function guessDetail(name: string, input: unknown): ToolDetail | undefined {
   if (!isRecord(input)) return undefined;
   if (name === 'Bash' && typeof input['command'] === 'string')
     return { type: 'command', command: input['command'] };
@@ -99,18 +265,90 @@ function detailOf(name: string, input: unknown): ToolDetail | undefined {
   return undefined;
 }
 
+/** A call's title when the harness gave none. */
+function titleOf(name: string, detail: ToolDetail | undefined): string {
+  if (detail?.type === 'command') return detail.command;
+  if (detail?.type === 'diff' || detail?.type === 'file') return detail.path;
+  if (detail?.type === 'document') return detail.title;
+  if (detail?.type === 'search') return detail.query;
+  if (detail?.type === 'url') return detail.url;
+  return name;
+}
+
+/** Its output, cut to its start and end when long (the end is where errors are). */
 function clip(output: string | undefined): { output?: string; outputTruncated?: boolean } {
   if (output === undefined) return {};
-  const text = output;
-  return text.length > MAX_OUTPUT
-    ? { output: text.slice(0, MAX_OUTPUT), outputTruncated: true }
-    : { output: text };
+  const { output: text, truncated } = truncateOutput(output);
+  return truncated ? { output: text, outputTruncated: true } : { output: text };
+}
+
+const isBackground = (item: ToolItem): boolean =>
+  item.detail?.type === 'command' && item.detail.background === true;
+
+/** How a turn ended, and what it used (`TurnResult`). */
+interface Outcome {
+  error?: string;
+  usage: Pick<TurnItem, 'costUsd' | 'inputTokens' | 'outputTokens' | 'contextTokens' | 'contextWindow'>;
+}
+
+/** What `send` resolved with, or `done` was given: a failure's message, or a `TurnResult`. */
+function outcomeOf(v: unknown): Outcome {
+  if (typeof v === 'string') return { error: v || 'The turn failed.', usage: {} };
+  const r = rec(v);
+  const usage: Outcome['usage'] = {};
+  for (const key of ['costUsd', 'inputTokens', 'outputTokens', 'contextTokens', 'contextWindow'] as const) {
+    const n = countOf(r[key]);
+    if (n !== undefined) usage[key] = n;
+  }
+  return r['error'] === undefined ? { usage } : { error: textOf(r['error']) || 'The turn failed.', usage };
+}
+
+/** A harness definition, checked. */
+interface Kit {
+  def: Harness;
+  id: string;
+  name: string;
+  models: ModelOption[];
+  /** Its permission modes; the first is the default. */
+  modes: PermissionMode[];
+  efforts: EffortOption[];
+  canFork: boolean;
 }
 
 interface Turn {
   started: number;
   ended: boolean;
   interrupted: boolean;
+  /** After a stop: when the turn is ended for a harness that does not end it. */
+  grace?: ReturnType<typeof setTimeout>;
+}
+
+/** One `send` of the harness: the turn it runs now (a steered message starts another). */
+interface Run {
+  turn: Turn;
+}
+
+interface Stream {
+  id: string;
+  text: string;
+}
+
+/** Where what the agent says goes: the chat itself, or a sub-agent's card (`parentId`). */
+interface Lane {
+  parentId?: string;
+  text?: Stream;
+  thinking?: Stream;
+  /** Its sub-agent ended: what it still says is dropped. */
+  closed?: boolean;
+}
+
+/** A tool call (or sub-agent) still open. */
+interface OpenTool {
+  item: ToolItem;
+  /** Stops it alone (`ToolCall.stop`). */
+  stop?: () => unknown;
+  /** A sub-agent's own lane. */
+  lane?: Lane;
 }
 
 type Ask =
@@ -128,41 +366,57 @@ type Ask =
 class KitSession implements AgentSession {
   private session: HarnessSession | undefined;
   private turn: Turn | undefined;
-  private text: { id: string; text: string } | undefined;
-  private thinking: { id: string; text: string } | undefined;
+  private run: Run | undefined;
+  private readonly main: Lane = {};
+  /** Open tool calls and sub-agents, by item id. */
+  private readonly tools = new Map<string, OpenTool>();
   private readonly asks = new Map<string, Ask>();
+  private mode: PermissionMode;
   private disposed = false;
+  /** `pids` threw once already: counted once, not on every scan. */
+  private pidsFailed = false;
 
   constructor(
-    private readonly def: Harness,
+    private readonly kit: Kit,
     private readonly opts: AgentStartOptions,
     private readonly events: AgentEvents,
     private readonly mod: ModRegistrar,
-  ) {}
+  ) {
+    this.mode = modeOf(opts.permissionMode) ?? kit.modes[0] ?? 'default';
+    if (!kit.modes.includes(this.mode)) this.mode = kit.modes[0] ?? 'default';
+  }
 
   async start(): Promise<void> {
+    const { def, models } = this.kit;
     const tools: ModMcpServer[] = (this.opts.mcpServers ?? []).map((s) => ({
       name: s.name,
       command: s.command,
       args: [...s.args],
       env: { ...s.env },
     }));
-    const model = this.opts.model ?? this.def.models?.find((m) => m.default === true)?.id;
-    const session = await this.def.start({
+    const model = this.opts.model ?? models.find((m) => m.isDefault === true)?.id;
+    const forkFrom = this.kit.canFork ? this.opts.forkFrom : undefined;
+    const session = await def.start({
       cwd: this.opts.cwd,
       ...(model === undefined ? {} : { model }),
       ...(this.opts.resumeId === undefined ? {} : { resumeId: this.opts.resumeId }),
+      ...(forkFrom === undefined ? {} : { forkFrom }),
+      permissionMode: this.mode,
+      ...(this.opts.effort === undefined ? {} : { effort: this.opts.effort }),
+      ...(this.opts.contextSize === undefined ? {} : { contextSize: this.opts.contextSize }),
+      ...(this.opts.fast === undefined ? {} : { fast: this.opts.fast }),
       tools,
       emit: this.emitter(),
     });
     if (typeof rec(session)['send'] !== 'function')
-      throw new Error(`${this.def.name}'s start() returned no session with a send()`);
+      throw new Error(`${this.kit.name}'s start() returned no session with a send()`);
     this.session = session;
     if (this.opts.resumeId !== undefined) this.events.nativeSessionId(this.opts.resumeId);
     this.events.meta({
       ...(model === undefined ? {} : { model }),
-      permissionMode: 'default',
-      permissionModes: ['default'],
+      permissionMode: this.mode,
+      permissionModes: this.kit.modes,
+      ...(this.kit.efforts.length > 0 ? { efforts: this.kit.efforts } : {}),
     });
   }
 
@@ -174,55 +428,54 @@ class KitSession implements AgentSession {
     return this.turn !== undefined && !this.turn.ended;
   }
 
-  // ------------------------------------------------------------- emitting
-
-  private closeText(): void {
-    const t = this.text;
-    if (t === undefined) return;
-    this.text = undefined;
-    this.events.upsert({ id: t.id, ts: Date.now(), kind: 'text', text: t.text, streaming: false });
+  private fault(what: string): (err: unknown) => void {
+    return (err) => this.mod.fault(`${this.kit.name}: ${what}`, err);
   }
 
-  private closeThinking(): void {
-    const t = this.thinking;
-    if (t === undefined) return;
-    this.thinking = undefined;
-    this.events.upsert({ id: t.id, ts: Date.now(), kind: 'thinking', text: t.text, streaming: false });
+  // ------------------------------------------------------------- emitting
+
+  private closeStream(lane: Lane, kind: 'text' | 'thinking'): void {
+    const s = lane[kind];
+    if (s === undefined) return;
+    delete lane[kind];
+    const parent = lane.parentId === undefined ? {} : { parentId: lane.parentId };
+    this.events.upsert({ id: s.id, ts: Date.now(), kind, text: s.text, streaming: false, ...parent });
+  }
+
+  private closeLane(lane: Lane): void {
+    this.closeStream(lane, 'text');
+    this.closeStream(lane, 'thinking');
+  }
+
+  private stream(lane: Lane, kind: 'text' | 'thinking', chunk: unknown): void {
+    if (!this.live() || lane.closed === true) return;
+    const piece = textOf(chunk);
+    if (piece === '') return;
+    this.closeStream(lane, kind === 'text' ? 'thinking' : 'text');
+    let s = lane[kind];
+    if (s === undefined) {
+      s = { id: `${kind === 'text' ? 'kt' : 'kk'}_${randomId()}`, text: '' };
+      lane[kind] = s;
+      const parent = lane.parentId === undefined ? {} : { parentId: lane.parentId };
+      this.events.upsert({ id: s.id, ts: Date.now(), kind, text: '', streaming: true, ...parent });
+    }
+    s.text += piece;
+    this.events.delta(s.id, piece);
+  }
+
+  /** What the agent (`lane` the chat) or a sub-agent (its card) says and does. */
+  private agentEmitter(lane: Lane): AgentEmitter {
+    return {
+      text: (chunk) => this.stream(lane, 'text', chunk),
+      thinking: (chunk) => this.stream(lane, 'thinking', chunk),
+      tool: (call) => this.tool(lane, call),
+      subagent: (call) => this.subagent(lane, call),
+    };
   }
 
   private emitter(): HarnessEmitter {
     return {
-      text: (chunk) => {
-        if (!this.live()) return;
-        const piece = textOf(chunk);
-        if (piece === '') return;
-        this.closeThinking();
-        if (this.text === undefined) {
-          this.text = { id: `kt_${randomId()}`, text: '' };
-          this.events.upsert({ id: this.text.id, ts: Date.now(), kind: 'text', text: '', streaming: true });
-        }
-        this.text.text += piece;
-        this.events.delta(this.text.id, piece);
-      },
-      thinking: (chunk) => {
-        if (!this.live()) return;
-        const piece = textOf(chunk);
-        if (piece === '') return;
-        this.closeText();
-        if (this.thinking === undefined) {
-          this.thinking = { id: `kk_${randomId()}`, text: '' };
-          this.events.upsert({
-            id: this.thinking.id,
-            ts: Date.now(),
-            kind: 'thinking',
-            text: '',
-            streaming: true,
-          });
-        }
-        this.thinking.text += piece;
-        this.events.delta(this.thinking.id, piece);
-      },
-      tool: (call) => this.tool(call),
+      ...this.agentEmitter(this.main),
       permission: (request) => this.permission(request),
       question: (questions) => this.question(questions),
       sessionId: (id) => {
@@ -231,8 +484,7 @@ class KitSession implements AgentSession {
       },
       error: (message) => {
         if (!this.live()) return;
-        this.closeText();
-        this.closeThinking();
+        this.closeLane(this.main);
         this.events.upsert({
           id: `kn_${randomId()}`,
           ts: Date.now(),
@@ -241,62 +493,203 @@ class KitSession implements AgentSession {
           text: textOf(message) || 'The harness failed.',
         });
       },
-      done: (error) => {
+      done: (result) => {
         if (this.turn !== undefined)
-          this.end(this.turn, error === undefined ? undefined : textOf(error) || 'The turn failed.');
+          this.end(this.turn, result === undefined ? { usage: {} } : outcomeOf(result));
+      },
+      meta: (meta) => this.meta(meta),
+    };
+  }
+
+  private meta(raw: unknown): void {
+    if (!this.live()) return;
+    const m = rec(raw);
+    const out: Parameters<AgentEvents['meta']>[0] = {};
+    const model = strOf(m['model']);
+    if (model !== undefined && model !== '') out.model = model;
+    if (Array.isArray(m['models'])) {
+      out.modelOptions = modelsOf(m['models']);
+      out.models = out.modelOptions.map((o) => o.id);
+    }
+    const title = strOf(m['title']);
+    if (title !== undefined) out.title = title;
+    const context = rec(m['context']);
+    const tokens = countOf(context['tokens']);
+    const window = countOf(context['window']);
+    if (tokens !== undefined && window !== undefined && window > 0) out.context = { tokens, window };
+    if (Array.isArray(m['commands']))
+      out.commands = listOf(m['commands'])
+        .map(rec)
+        .flatMap((c) => {
+          const name = strOf(c['name'])?.replace(/^\//, '');
+          if (name === undefined || !COMMAND_NAME.test(name)) return [];
+          const command: SlashCommand = { name };
+          const description = strOf(c['description']);
+          const argumentHint = strOf(c['argumentHint']);
+          if (description !== undefined) command.description = description;
+          if (argumentHint !== undefined) command.argumentHint = argumentHint;
+          return [command];
+        });
+    const mode = modeOf(m['permissionMode']);
+    if (mode !== undefined && this.kit.modes.includes(mode)) out.permissionMode = this.mode = mode;
+    const effort = strOf(m['effort']);
+    if (effort !== undefined) out.effort = effort;
+    const size = intOf(m['contextSize']);
+    if (size !== undefined && size >= 0) out.contextSize = size;
+    if (typeof m['fast'] === 'boolean') out.fast = m['fast'];
+    if (Object.keys(out).length > 0) this.events.meta(out);
+  }
+
+  /** Adds images to a call: bytes at once, files once read. */
+  private images(open: OpenTool, raw: unknown): void {
+    const now: ImageRef[] = [];
+    for (const img of listOf(raw).map(rec)) {
+      const name = strOf(img['name']);
+      const data = img['data'];
+      const path = strOf(img['path']);
+      if (typeof data === 'string' || data instanceof Uint8Array) {
+        const ref = this.events.image(data, name);
+        if (ref !== undefined) now.push(ref);
+      } else if (path !== undefined) {
+        void this.events.imageFile(path, name).then((ref) => {
+          if (ref !== undefined && this.live())
+            this.put(open, { images: [...(open.item.images ?? []), ref] });
+          return ref;
+        });
+      }
+    }
+    if (now.length > 0) this.put(open, { images: [...(open.item.images ?? []), ...now] });
+  }
+
+  /** A tool call (or a sub-agent's card) starts in `lane`. */
+  private open(lane: Lane, item: ToolItem, stop: unknown, images: unknown): OpenTool {
+    const open: OpenTool = { item };
+    if (typeof stop === 'function') {
+      open.stop = (): unknown => Reflect.apply(stop, undefined, []);
+      item.stoppable = true;
+    }
+    if (lane.parentId !== undefined) item.parentId = lane.parentId;
+    if (!this.live() || lane.closed === true) return open;
+    this.tools.set(item.id, open);
+    this.closeLane(lane);
+    this.events.upsert(item);
+    this.images(open, images);
+    return open;
+  }
+
+  private isOpen(open: OpenTool): boolean {
+    return this.live() && this.tools.get(open.item.id) === open;
+  }
+
+  /** A change to a call, shown. */
+  private put(open: OpenTool, change: Partial<ToolItem>): void {
+    open.item = { ...open.item, ...change };
+    if (this.live()) this.events.upsert(open.item);
+  }
+
+  /** A call ends; a sub-agent's card ends with all it still has open. */
+  private close(open: OpenTool, change: Partial<ToolItem> & { status: ToolStatus }): void {
+    this.tools.delete(open.item.id);
+    this.put(open, change);
+    const lane = open.lane;
+    if (lane === undefined) return;
+    lane.closed = true;
+    this.closeLane(lane);
+    // Deleting from a Map while going through it is fine: what is gone is not visited.
+    for (const child of this.tools.values())
+      if (child.item.parentId === open.item.id && this.tools.get(child.item.id) === child)
+        this.abandon(child, change.status === 'done', 'Its agent ended first');
+  }
+
+  /** Closes a call its harness left open: done when what it was part of ended well, else failed. */
+  private abandon(open: OpenTool, ok: boolean, note: string): void {
+    this.close(open, {
+      status: ok ? 'done' : 'error',
+      ...(ok || open.item.output !== undefined ? {} : { output: note }),
+    });
+  }
+
+  private handle(open: OpenTool): ToolHandle {
+    return {
+      update: (change) => {
+        if (!this.isOpen(open)) return;
+        const p = rec(change);
+        const title = strOf(p['title']);
+        const detail = p['detail'] === undefined ? undefined : detailFrom(p['detail']);
+        this.put(open, {
+          ...(title === undefined ? {} : { title }),
+          ...(detail === undefined ? {} : { detail }),
+          ...clip(strOf(p['output'])),
+        });
+        this.images(open, p['images']);
+      },
+      finish: (end) => {
+        if (!this.isOpen(open)) return;
+        const r = rec(end);
+        const exitCode = intOf(r['exitCode']);
+        let detail = (r['detail'] === undefined ? undefined : detailFrom(r['detail'])) ?? open.item.detail;
+        if (exitCode !== undefined && detail?.type === 'command') detail = { ...detail, exitCode };
+        const given = r['status'];
+        const status: ToolStatus =
+          given === 'error' || given === 'denied' || given === 'done'
+            ? given
+            : exitCode !== undefined && exitCode !== 0
+              ? 'error'
+              : 'done';
+        this.close(open, {
+          status,
+          ...(detail === undefined ? {} : { detail }),
+          ...clip(strOf(r['output'])),
+        });
+        this.images(open, r['images']);
       },
     };
   }
 
-  private tool(raw: ToolCall): ToolHandle {
+  private tool(lane: Lane, raw: ToolCall): ToolHandle {
     const call = rec(raw);
     const name = strOf(call['name']) || 'Tool';
     const input = call['input'];
-    const detail = detailOf(name, input);
-    let item: Extract<ChatItem, { kind: 'tool' }> = {
+    const detail = detailFrom(call['detail']) ?? guessDetail(name, input);
+    const item: ToolItem = {
       id: `kc_${randomId()}`,
       ts: Date.now(),
       kind: 'tool',
       name,
-      title: strOf(call['title']) ?? (detail?.type === 'command' ? detail.command : name),
+      title: strOf(call['title']) ?? titleOf(name, detail),
       status: 'running',
       ...(input === undefined ? {} : { input }),
       ...(detail === undefined ? {} : { detail }),
     };
-    let open = this.live();
-    if (open) {
-      this.closeText();
-      this.closeThinking();
-      this.events.upsert(item);
-    }
-    return {
-      update: (change) => {
-        if (!open || !this.live()) return;
-        const progress = rec(change);
-        const title = strOf(progress['title']);
-        item = Object.assign({}, item, title === undefined ? {} : { title }, clip(strOf(progress['output'])));
-        this.events.upsert(item);
-      },
-      finish: (end) => {
-        if (!open || !this.live()) return;
-        open = false;
-        const result = rec(end);
-        const status: ToolStatus =
-          result['status'] === 'error' ? 'error' : result['status'] === 'denied' ? 'denied' : 'done';
-        item = Object.assign({}, item, { status }, clip(strOf(result['output'])));
-        this.events.upsert(item);
-      },
+    return this.handle(this.open(lane, item, call['stop'], call['images']));
+  }
+
+  private subagent(lane: Lane, raw: SubagentCall): SubagentHandle {
+    const call = rec(raw);
+    const prompt = strOf(call['prompt']);
+    const given = call['input'];
+    const input = prompt === undefined ? given : isRecord(given) ? { ...given, prompt } : { prompt };
+    const item: ToolItem = {
+      id: `ka_${randomId()}`,
+      ts: Date.now(),
+      kind: 'tool',
+      name: 'Task',
+      title: textOf(call['title']).trim() || 'Agent',
+      status: 'running',
+      ...(input === undefined ? {} : { input }),
     };
+    const open = this.open(lane, item, call['stop'], undefined);
+    open.lane = { parentId: item.id };
+    return { ...this.handle(open), emit: this.agentEmitter(open.lane) };
   }
 
   private permission(raw: PermissionAsk): Promise<'allow' | 'deny'> {
     if (!this.live()) return Promise.resolve('deny');
-    this.closeText();
-    this.closeThinking();
+    this.closeLane(this.main);
     const request = rec(raw);
     const tool = strOf(request['tool']) || 'Tool';
     const input = request['input'];
-    const detail = detailOf(tool, input);
+    const detail = detailFrom(request['detail']) ?? guessDetail(tool, input);
     const item: Extract<ChatItem, { kind: 'permission' }> = {
       id: `kp_${randomId()}`,
       ts: Date.now(),
@@ -318,8 +711,7 @@ class KitSession implements AgentSession {
   private question(raw: readonly Question[]): Promise<Record<string, string> | undefined> {
     const questions: unknown = raw;
     if (!this.live() || !Array.isArray(questions)) return Promise.resolve(undefined);
-    this.closeText();
-    this.closeThinking();
+    this.closeLane(this.main);
     const item: Extract<ChatItem, { kind: 'question' }> = {
       id: `kq_${randomId()}`,
       ts: Date.now(),
@@ -354,47 +746,105 @@ class KitSession implements AgentSession {
     this.asks.clear();
   }
 
-  private end(turn: Turn, error?: string): void {
-    if (turn.ended) return;
-    turn.ended = true;
-    this.cancelAsks();
-    this.closeText();
-    this.closeThinking();
+  /** The turn's end in the transcript, with the main lane's text closed first. */
+  private turnItem(turn: Turn, outcome: TurnItem['outcome'], result: Outcome): void {
+    this.closeLane(this.main);
     if (!this.live()) return;
-    const outcome = error !== undefined ? 'error' : turn.interrupted ? 'interrupted' : 'completed';
     this.events.upsert({
       id: `kd_${randomId()}`,
       ts: Date.now(),
       kind: 'turn',
       outcome,
       durationMs: Date.now() - turn.started,
-      ...(error === undefined ? {} : { error }),
+      ...result.usage,
+      ...(result.error === undefined ? {} : { error: result.error }),
     });
-    this.events.status('idle');
+  }
+
+  private end(turn: Turn, result: Outcome): void {
+    if (turn.ended) return;
+    turn.ended = true;
+    clearTimeout(turn.grace);
+    this.cancelAsks();
+    const outcome = result.error !== undefined ? 'error' : turn.interrupted ? 'interrupted' : 'completed';
+    // What it left open is closed with it: all but commands that keep running in the background.
+    for (const open of this.tools.values())
+      if (this.tools.get(open.item.id) === open && !isBackground(open.item))
+        this.abandon(
+          open,
+          outcome === 'completed',
+          outcome === 'interrupted' ? 'Stopped' : 'The turn failed',
+        );
+    this.turnItem(turn, outcome, result);
+    if (this.live()) this.events.status('idle');
   }
 
   // ----------------------------------------------------------- the session
 
-  send(text: string, attachments?: AgentAttachment[]): Promise<void> {
-    const session = this.session;
-    if (session === undefined || this.disposed) return Promise.reject(new Error('it has stopped'));
-    const turn: Turn = { started: Date.now(), ended: false, interrupted: false };
-    this.turn = turn;
-    this.events.status('running');
+  private filesOf(attachments: AgentAttachment[] | undefined): HarnessAttachment[] | undefined {
     const files = (attachments ?? []).map((a) => {
       const file: HarnessAttachment = { mediaType: a.mediaType, data: a.data };
       if (a.name !== undefined) file.name = a.name;
       if (a.path !== undefined) file.path = a.path;
       return file;
     });
-    // The turn runs on its own: `send` only hands the message over.
+    return files.length > 0 ? files : undefined;
+  }
+
+  send(text: string, attachments?: AgentAttachment[]): Promise<void> {
+    const session = this.session;
+    if (session === undefined || this.disposed) return Promise.reject(new Error('it has stopped'));
+    const files = this.filesOf(attachments);
+    // In the middle of a turn: only after acceptsMessage said yes.
+    if (this.busy() && this.run !== undefined) return this.steer(session, this.run, text, files);
+    const run: Run = { turn: { started: Date.now(), ended: false, interrupted: false } };
+    this.run = run;
+    this.turn = run.turn;
+    this.events.status('running');
+    // The turn runs on its own: `send` only hands the message over. It ends the turn
+    // that runs when it settles: a message steered in meanwhile started another.
     void Promise.resolve()
-      .then(() => session.send(text, files.length > 0 ? files : undefined))
+      .then(() => session.send(text, files))
       .then(
-        () => this.end(turn),
-        (err: unknown) => this.end(turn, describe(err)),
+        (result: unknown) => this.end(run.turn, outcomeOf(result ?? {})),
+        (err: unknown) => this.end(run.turn, { error: describe(err), usage: {} }),
       );
     return Promise.resolve();
+  }
+
+  /** A message in the middle of a turn: the turn that runs ends here, the rest is this message's. */
+  private async steer(
+    session: HarnessSession,
+    run: Run,
+    text: string,
+    files: HarnessAttachment[] | undefined,
+  ): Promise<void> {
+    if (typeof session.steer !== 'function') throw new Error(`${this.kit.name} is busy`);
+    const prev = run.turn;
+    prev.ended = true;
+    this.turnItem(prev, 'completed', { usage: {} });
+    run.turn = { started: Date.now(), ended: false, interrupted: false };
+    this.turn = run.turn;
+    this.events.status('running');
+    await bounded(
+      () => session.steer?.(text, files),
+      (err) => {
+        this.fault('steer')(err);
+        this.emitter().error(`${this.kit.name} could not take the message: ${describe(err)}`);
+      },
+    );
+  }
+
+  acceptsMessage(): boolean {
+    const turn = this.turn;
+    return (
+      turn !== undefined &&
+      !turn.ended &&
+      !turn.interrupted &&
+      this.asks.size === 0 &&
+      !this.disposed &&
+      typeof this.session?.steer === 'function'
+    );
   }
 
   async interrupt(): Promise<void> {
@@ -403,13 +853,42 @@ class KitSession implements AgentSession {
     turn.interrupted = true;
     this.cancelAsks();
     const session = this.session;
-    if (session !== undefined)
-      await bounded(
-        () => session.interrupt(),
-        (err) => this.mod.fault(`${this.def.name}: interrupt`, err),
-      );
-    // A harness whose send does not return when stopped: the turn ends anyway.
-    setTimeout(() => this.end(turn), STOP_GRACE_MS);
+    if (session !== undefined) await bounded(() => session.interrupt(), this.fault('interrupt'));
+    this.grace(turn);
+  }
+
+  /** A harness whose send does not return when stopped: the turn ends anyway, a little later. */
+  private grace(turn: Turn): void {
+    clearTimeout(turn.grace);
+    if (!turn.ended) turn.grace = setTimeout(() => this.end(turn, { usage: {} }), STOP_GRACE_MS);
+  }
+
+  async stopTask(itemId: string): Promise<void> {
+    const open = this.tools.get(itemId);
+    const stop = open?.stop;
+    if (stop === undefined) throw new Error('it cannot be stopped on its own');
+    try {
+      await limited(stop);
+    } catch (err) {
+      this.fault('stop')(err);
+      throw err;
+    }
+  }
+
+  pids(): ProcessRoot[] {
+    const session = this.session;
+    if (session?.pids === undefined || this.disposed) return [];
+    try {
+      return listOf(session.pids()).flatMap((p): ProcessRoot[] => {
+        const pid = intOf(isRecord(p) ? p['pid'] : p);
+        if (pid === undefined || pid <= 0) return [];
+        return [isRecord(p) && p['agent'] === true ? { pid, agent: true } : { pid }];
+      });
+    } catch (err) {
+      if (!this.pidsFailed) this.fault('pids')(err);
+      this.pidsFailed = true;
+      return [];
+    }
   }
 
   resolvePermission(itemId: string, decision: PermissionDecision): void {
@@ -431,31 +910,58 @@ class KitSession implements AgentSession {
     this.afterAnswer();
   }
 
-  setPermissionMode(): Promise<void> {
-    this.events.meta({ permissionMode: 'default' });
-    return Promise.resolve();
+  async setPermissionMode(mode: PermissionMode): Promise<void> {
+    const session = this.session;
+    if (this.kit.modes.includes(mode)) {
+      if (session?.setPermissionMode !== undefined)
+        await bounded(() => session.setPermissionMode?.(mode), this.fault('setPermissionMode'));
+      this.mode = mode;
+    }
+    this.events.meta({ permissionMode: this.mode });
   }
 
   async setModel(model: string): Promise<void> {
     const session = this.session;
     if (session?.setModel !== undefined)
-      await bounded(
-        () => session.setModel?.(model),
-        (err) => this.mod.fault(`${this.def.name}: setModel`, err),
-      );
+      await bounded(() => session.setModel?.(model), this.fault('setModel'));
     this.events.meta({ model });
+  }
+
+  async setEffort(effort: string): Promise<void> {
+    const session = this.session;
+    if (session?.setEffort !== undefined)
+      await bounded(() => session.setEffort?.(effort), this.fault('setEffort'));
+    this.events.meta({ effort });
+  }
+
+  async setContextSize(size: number): Promise<void> {
+    const session = this.session;
+    if (session?.setContextSize !== undefined)
+      await bounded(() => session.setContextSize?.(size), this.fault('setContextSize'));
+    this.events.meta({ contextSize: size });
+  }
+
+  async setFast(on: boolean): Promise<void> {
+    const session = this.session;
+    if (session?.setFast !== undefined) await bounded(() => session.setFast?.(on), this.fault('setFast'));
+    this.events.meta({ fast: on });
   }
 
   async dispose(): Promise<void> {
     if (this.disposed) return;
-    this.disposed = true;
+    // Nothing is left running in the transcript once the harness is gone.
+    const turn = this.turn;
+    if (turn !== undefined) {
+      turn.ended = true;
+      clearTimeout(turn.grace);
+    }
     this.cancelAsks();
+    for (const open of this.tools.values())
+      if (this.tools.get(open.item.id) === open) this.abandon(open, false, 'Stopped');
+    this.closeLane(this.main);
+    this.disposed = true;
     const session = this.session;
-    if (session !== undefined)
-      await bounded(
-        () => session.dispose(),
-        (err) => this.mod.fault(`${this.def.name}: dispose`, err),
-      );
+    if (session !== undefined) await bounded(() => session.dispose(), this.fault('dispose'));
   }
 }
 
@@ -469,43 +975,41 @@ export function kitAdapter(def: Harness, mod: ModRegistrar): AgentAdapter {
   const name = strOf(raw['name'])?.trim() ?? '';
   if (name === '') throw new Error('harness(): "name" is missing');
   if (typeof raw['start'] !== 'function') throw new Error('harness(): "start" must be a function');
-  const models: ModelOption[] = (Array.isArray(raw['models']) ? (raw['models'] as unknown[]) : [])
-    .map(rec)
-    .flatMap((m) => {
-      const mid = strOf(m['id']);
-      if (mid === undefined) return [];
-      const mname = strOf(m['name']);
-      const description = strOf(m['description']);
-      return [
-        {
-          id: mid,
-          ...(mname === undefined ? {} : { name: mname }),
-          ...(description === undefined ? {} : { description }),
-          ...(m['default'] === true ? { isDefault: true } : {}),
-        },
-      ];
-    });
+  const models = modelsOf(raw['models']);
+  const modes = [...new Set(listOf(raw['permissionModes']).flatMap((m) => modeOf(m) ?? []))];
+  const kit: Kit = {
+    def,
+    id,
+    name,
+    models,
+    modes: modes.length > 0 ? modes : ['default'],
+    efforts: effortsOf(raw['efforts']),
+    canFork: raw['fork'] === true,
+  };
   const shortName = strOf(raw['shortName']);
   const monogram = strOf(raw['monogram']);
   const hasDetect = typeof raw['detect'] === 'function';
+  const hasHistory = typeof raw['history'] === 'function';
   return {
     kind: id,
     name: name.slice(0, 60),
     ...(shortName === undefined ? {} : { shortName: shortName.slice(0, 30) }),
     ...(monogram !== undefined && /^\S{1,2}$/u.test(monogram) ? { monogram } : {}),
+    ...(kit.canFork ? { canFork: true } : {}),
     source: 'mod',
     async detect() {
-      const known = models.length > 0 ? { models: models.map((m) => m.id), modelOptions: models } : {};
-      if (!hasDetect || def.detect === undefined)
-        return { available: true, permissionModes: ['default'], ...known };
+      const known = {
+        permissionModes: kit.modes,
+        ...(models.length > 0 ? { models: models.map((m) => m.id), modelOptions: models } : {}),
+      };
+      if (!hasDetect || def.detect === undefined) return { available: true, ...known };
       try {
         const s: unknown = await def.detect();
-        if (!isRecord(s)) return { available: true, permissionModes: ['default'], ...known };
+        if (!isRecord(s)) return { available: true, ...known };
         return {
           available: s['available'] !== false,
           ...(typeof s['version'] === 'string' ? { version: s['version'] } : {}),
           ...(typeof s['setupHint'] === 'string' ? { setupHint: s['setupHint'] } : {}),
-          permissionModes: ['default'],
           ...known,
         };
       } catch (err) {
@@ -514,7 +1018,7 @@ export function kitAdapter(def: Harness, mod: ModRegistrar): AgentAdapter {
       }
     },
     async start(opts, events) {
-      const session = new KitSession(def, opts, events, mod);
+      const session = new KitSession(kit, opts, events, mod);
       try {
         await session.start();
       } catch (err) {
@@ -524,6 +1028,33 @@ export function kitAdapter(def: Harness, mod: ModRegistrar): AgentAdapter {
       }
       return session;
     },
-    listResumable: () => Promise.resolve([]),
+    async listResumable(limit = 50): Promise<ResumableSession[]> {
+      if (!hasHistory || def.history === undefined) return [];
+      const history = def.history.bind(def);
+      const list = await bounded(
+        () => history(limit),
+        (err) => mod.fault(`${name}: history`, err),
+      );
+      return listOf(list)
+        .map(rec)
+        .flatMap((c): ResumableSession[] => {
+          const resumeId = strOf(c['resumeId']);
+          const cwd = strOf(c['cwd']);
+          if (resumeId === undefined || resumeId === '' || cwd === undefined) return [];
+          const count = intOf(c['messageCount']);
+          return [
+            {
+              agent: id,
+              agentName: name,
+              resumeId,
+              cwd,
+              title: textOf(c['title']).trim() || 'Untitled',
+              updatedAt: countOf(c['updatedAt']) ?? 0,
+              ...(count === undefined ? {} : { messageCount: count }),
+            },
+          ];
+        })
+        .slice(0, limit);
+    },
   };
 }

@@ -732,7 +732,13 @@ export class ChatSession implements LiveSession {
 
   /** This chat, as mods' hooks see it. */
   private ref(): ChatRef {
-    return { chatId: this.info.id, agent: this.info.agent ?? DEFAULT_AGENT, cwd: this.info.cwd };
+    return {
+      chatId: this.info.id,
+      agent: this.info.agent ?? DEFAULT_AGENT,
+      cwd: this.info.cwd,
+      status: this.info.status,
+      ...(this.info.model === undefined ? {} : { model: this.info.model }),
+    };
   }
 
   /**

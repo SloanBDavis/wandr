@@ -3,6 +3,6 @@
   "name": "Kit Echo",
   "version": "1.2.0",
   "description": "An agent written with the harness kit: it streams, uses a tool, asks and remembers.",
-  "api": "^1",
+  "api": "^1.2",
   "daemon": "daemon.ts"
 }

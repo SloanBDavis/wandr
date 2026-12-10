@@ -5,6 +5,8 @@ import { haptic } from '../lib/util';
 import { GlassButton } from './glass';
 import { ModGlyph } from './glyph';
 import { Icon, Spinner } from './icons';
+import { lazy } from './lazy';
+import type { ModViews } from './mod-views';
 import { alertDialog, openSheet, toast } from './overlay';
 
 /**
@@ -235,6 +237,30 @@ function ModEmpty(p: Parameters<Ui['Empty']>[0]): JSX.Element {
   );
 }
 
+/** The chat's renderers (ui/mod-views.tsx), loaded with the first one a mod draws; plain text until then. */
+const views = (): Promise<ModViews> => import('./mod-views').then((m) => m.default);
+type P<K extends keyof ModViews> = Parameters<Ui[K]>[0];
+const ModCode = lazy<P<'Code'>>(
+  () => views().then((v) => ({ default: v.Code })),
+  (p) => <pre class="mod-plain">{p.code}</pre>,
+);
+const ModDiff = lazy<P<'Diff'>>(
+  () => views().then((v) => ({ default: v.Diff })),
+  (p) => <pre class="mod-plain">{p.patch}</pre>,
+);
+const ModOutput = lazy<P<'Output'>>(
+  () => views().then((v) => ({ default: v.Output })),
+  (p) => <pre class="mod-plain">{p.text}</pre>,
+);
+const ModMarkdown = lazy<P<'Markdown'>>(
+  () => views().then((v) => ({ default: v.Markdown })),
+  (p) => <p class="mod-plain">{p.text}</p>,
+);
+const ModImages = lazy<P<'Images'>>(
+  () => views().then((v) => ({ default: v.Images })),
+  () => null,
+);
+
 /** `wandr.ui` for a mod: the app's components, and its sheets, alerts and toasts. */
 export function modUi(mod: string, gen: number): Ui {
   return {
@@ -248,6 +274,11 @@ export function modUi(mod: string, gen: number): Ui {
     Glyph: ({ monogram, icon, size }) => <ModGlyph icon={icon} monogram={monogram} size={size ?? 30} />,
     Spinner: ({ size }) => <Spinner size={size ?? 16} />,
     Empty: ModEmpty,
+    Code: (p) => <ModCode {...p} />,
+    Diff: (p) => <ModDiff {...p} />,
+    Output: (p) => <ModOutput {...p} />,
+    Markdown: (p) => <ModMarkdown {...p} />,
+    Images: (p) => <ModImages {...p} />,
     sheet(content, options = {}) {
       return openSheet(
         (close) => (

@@ -24,11 +24,11 @@
  */
 
 /** The mod API version this wandr implements (semver). Mod authors: use `wandr.api`. */
-export const MOD_API_VERSION = '1.1.0';
+export const MOD_API_VERSION = '1.2.0';
 
 /** What `activate` gets. Everything it registers is removed when the mod stops. */
 export interface Wandr {
-  /** The mod API version given to the mod, e.g. "1.0.0". */
+  /** The mod API version given to the mod, e.g. "1.2.0". */
   readonly api: string;
   /** wandr's own version, e.g. "0.8.0". For messages: decide what to use by `api`. */
   readonly version: string;
@@ -128,11 +128,60 @@ export interface Harness {
   /** Models to choose from. Absent: no model picker. */
   models?: HarnessModel[];
   /**
+   * API 1.2. The permission modes it can switch between (`HarnessSession.setPermissionMode`);
+   * the first is the one a chat starts with. Absent: "default" only, and no mode picker.
+   */
+  permissionModes?: PermissionMode[];
+  /**
+   * API 1.2. Thinking levels it offers whatever the model, lowest first. For levels
+   * that depend on the model, give them on its `HarnessModel` instead.
+   */
+  efforts?: HarnessEffort[];
+  /**
+   * API 1.2. `start` takes `forkFrom`: a side chat continues this conversation in a new
+   * one. Without it a side chat starts with the conversation's text in its first message.
+   */
+  fork?: boolean;
+  /**
+   * API 1.2. Its past conversations on this computer, newest first, at most `limit`:
+   * listed in "All chats", where opening one continues it (`start` with `resumeId`).
+   * Must be quick; what throws or takes longer than 5 seconds lists none.
+   */
+  history?(limit: number): HarnessConversation[] | Promise<HarnessConversation[]>;
+  /**
    * Starts (or, with `resumeId`, continues) one chat's conversation. wandr
    * keeps the transcript itself: a continued conversation need not be shown
    * again. A throw is shown in the chat.
    */
   start(context: HarnessContext): HarnessSession | Promise<HarnessSession>;
+}
+
+/**
+ * How much an agent may do without asking, as the app's mode picker names it:
+ * "default" (ask), "acceptEdits", "plan", "auto" (the agent decides what to ask)
+ * and "bypassPermissions" (ask nothing). A harness decides what each means to it.
+ */
+export type PermissionMode = 'default' | 'acceptEdits' | 'plan' | 'auto' | 'bypassPermissions';
+
+/** A thinking level (API 1.2). */
+export interface HarnessEffort {
+  id: string;
+  /** e.g. "High". */
+  name?: string;
+  description?: string;
+}
+
+/** A past conversation, for "All chats" (API 1.2). */
+export interface HarnessConversation {
+  /** What `start` gets as `resumeId` to continue it. */
+  resumeId: string;
+  /** Its first message or a summary. */
+  title: string;
+  /** Its folder. */
+  cwd: string;
+  /** When it last changed (ms since 1970). */
+  updatedAt: number;
+  messageCount?: number;
 }
 
 export interface HarnessStatus {
@@ -148,6 +197,16 @@ export interface HarnessModel {
   description?: string;
   /** Used when the user picks none. */
   default?: boolean;
+  /** API 1.2. Thinking levels this model takes (`HarnessSession.setEffort`), lowest first. */
+  efforts?: HarnessEffort[];
+  /** API 1.2. The level it uses when none is picked. */
+  defaultEffort?: string;
+  /** API 1.2. Context window sizes it can run with, in tokens, smallest first (`setContextSize`). */
+  contextSizes?: number[];
+  /** API 1.2. The size it runs with when none is picked. */
+  defaultContextSize?: number;
+  /** API 1.2. It has a fast mode (`setFast`). */
+  fast?: boolean;
 }
 
 export interface HarnessContext {
@@ -161,6 +220,20 @@ export interface HarnessContext {
   readonly tools: readonly McpServer[];
   /** How the harness tells the chat what happens. */
   readonly emit: HarnessEmitter;
+  /** API 1.2. The permission mode picked: one of `Harness.permissionModes` ("default" without them). */
+  readonly permissionMode: PermissionMode;
+  /** API 1.2. The thinking level picked, if any. */
+  readonly effort?: string;
+  /** API 1.2. The context window size picked, in tokens, if any. */
+  readonly contextSize?: number;
+  /** API 1.2. Fast mode: on, off, or absent for the harness's own choice. */
+  readonly fast?: boolean;
+  /**
+   * API 1.2, with `Harness.fork`: start a new conversation that continues the one with
+   * this id as it is now (the original is not changed), and report the new one's id
+   * with `emit.sessionId`. Never given with `resumeId`.
+   */
+  readonly forkFrom?: string;
 }
 
 /** One chat's conversation with the agent. */
@@ -168,15 +241,55 @@ export interface HarnessSession {
   /**
    * The user's message: one turn. The turn ends when the returned promise
    * settles (it is a failed turn when it rejects), or earlier with `emit.done`.
-   * The next message comes after the turn ends.
+   * It may resolve with what the turn used (API 1.2). The next message comes
+   * after the turn ends, unless the harness has `steer`.
    */
-  send(text: string, attachments?: readonly HarnessAttachment[]): void | Promise<void>;
+  send(
+    text: string,
+    attachments?: readonly HarnessAttachment[],
+  ): void | TurnResult | Promise<void | TurnResult>;
+  /**
+   * API 1.2. A message the user sent while a turn runs, given at once: the harness
+   * takes it into the work in progress. The chat shows the turn that ran as ended
+   * there, and the rest of the work as this message's turn, which ends when the
+   * `send` that runs settles. Not called while a question or approval waits, or
+   * after the turn was stopped. Absent: messages wait for the turn to end.
+   */
+  steer?(text: string, attachments?: readonly HarnessAttachment[]): void | Promise<void>;
   /** Stop the turn now. Questions and approvals still waiting are cancelled. */
   interrupt(): void | Promise<void>;
   /** The user picked another model. */
   setModel?(model: string): void | Promise<void>;
+  /** API 1.2. The user picked another of `Harness.permissionModes`. */
+  setPermissionMode?(mode: PermissionMode): void | Promise<void>;
+  /** API 1.2. The user picked another thinking level. */
+  setEffort?(effort: string): void | Promise<void>;
+  /** API 1.2. The user picked another context window size, in tokens. */
+  setContextSize?(size: number): void | Promise<void>;
+  /** API 1.2. The user switched fast mode on or off. */
+  setFast?(on: boolean): void | Promise<void>;
+  /**
+   * API 1.2. The processes it runs now: an agent program it started, commands it runs
+   * for the agent. What they start counts as the chat's: a dev server one of them
+   * starts is offered as the chat's preview. A number is a command or a shell (which
+   * may itself be the server); `{ pid, agent: true }` is an agent program, whose own
+   * ports are not dev servers (only what it starts counts). Must be quick.
+   */
+  pids?(): ReadonlyArray<number | { pid: number; agent?: boolean }>;
   /** The chat is closed, archived or deleted, or the mod stops: let go of everything. */
   dispose(): void | Promise<void>;
+}
+
+/** What a turn used, shown with its end (API 1.2). Every field is optional. */
+export interface TurnResult {
+  /** The turn failed, with this message. */
+  error?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  costUsd?: number;
+  /** Tokens in the model's context after the turn; with `contextWindow`, how full it is. */
+  contextTokens?: number;
+  contextWindow?: number;
 }
 
 /** A file sent with a message. */
@@ -189,14 +302,30 @@ export interface HarnessAttachment {
   path?: string;
 }
 
-/** What a harness reports while it works. Every method is safe to call at any time. */
-export interface HarnessEmitter {
+/**
+ * What the agent, or one of its sub-agents, says and does: `HarnessEmitter`, and a
+ * sub-agent's `SubagentHandle.emit` for what goes inside its card.
+ */
+export interface AgentEmitter {
   /** Text of the agent's reply, as it streams. A tool call in between starts a new message. */
   text(chunk: string): void;
   /** The agent's reasoning, as it streams. */
   thinking(chunk: string): void;
-  /** A tool call starts. Finish it with the handle. */
+  /**
+   * A tool call starts. Finish it with the handle. One still open when the turn ends is
+   * closed by wandr (failed when the turn was stopped or failed), unless it is a command
+   * left running in the background (`detail.background`).
+   */
   tool(call: ToolCall): ToolHandle;
+  /**
+   * API 1.2. A sub-agent starts: a card in the chat, with what it says and does inside
+   * (through the handle's `emit`) and, once finished, its report (`finish({ output })`).
+   */
+  subagent(call: SubagentCall): SubagentHandle;
+}
+
+/** What a harness reports while it works. Every method is safe to call at any time. */
+export interface HarnessEmitter extends AgentEmitter {
   /**
    * Asks the user to approve something (mods' permission policies are asked
    * first). Resolves with their answer; 'deny' when the turn is stopped first.
@@ -211,8 +340,34 @@ export interface HarnessEmitter {
   sessionId(id: string): void;
   /** An error to show in the chat (the turn goes on). */
   error(message: string): void;
-  /** Ends the turn now, failed when `error` is given. */
-  done(error?: string): void;
+  /**
+   * Ends the turn now: failed when given a message (or a result with `error`). A
+   * result (API 1.2) also says what the turn used.
+   */
+  done(result?: string | TurnResult): void;
+  /**
+   * API 1.2. What is in effect changed: the model (or the models to choose from), the
+   * chat's title, how full the context is, the slash commands it takes (replacing the
+   * list), the permission mode, thinking level, context size or fast mode.
+   */
+  meta(meta: HarnessMeta): void;
+}
+
+/** `emit.meta` (API 1.2): only what is given changes. */
+export interface HarnessMeta {
+  model?: string;
+  models?: HarnessModel[];
+  /** A title for the chat (unless the user named it). */
+  title?: string;
+  /** How full the model's context is now. */
+  context?: { tokens: number; window: number };
+  /** Its own slash commands, offered in the `/` menu: such a message goes to `send` as typed. */
+  commands?: Array<{ name: string; description?: string; argumentHint?: string }>;
+  permissionMode?: PermissionMode;
+  effort?: string;
+  /** In tokens; 0 clears it. */
+  contextSize?: number;
+  fast?: boolean;
 }
 
 export interface ToolCall {
@@ -224,13 +379,95 @@ export interface ToolCall {
   /** One line about it, e.g. the command or the file. */
   title?: string;
   input?: unknown;
+  /** API 1.2. What it does, for the app to show natively: a command, a diff, a file, a to-do list… */
+  detail?: ToolCallDetail;
+  /** API 1.2. Images in its input (a screenshot it was given). */
+  images?: readonly HarnessImage[];
+  /**
+   * API 1.2. Stops this call alone, while the turn and the rest go on (a sub-agent, a
+   * command left running in the background): with it, the app offers Stop while it
+   * runs. Finish the call once it has stopped. What it throws is shown to the user.
+   */
+  stop?(): void | Promise<void>;
 }
 
+/**
+ * What a tool call does (API 1.2), shown the way the app shows the same thing from
+ * the agents built into wandr:
+ *
+ * - `command`: a shell command; `exitCode` once known. `background`: it keeps running
+ *   after its call returned (a dev server, a watcher), so it stays open past the turn
+ *   until it is finished (or stopped, with `ToolCall.stop`).
+ * - `diff`: a change to a file, as a unified diff (`patch`) or as the text `before` and
+ *   `after` (wandr makes the diff; `before` empty or absent: a new file).
+ * - `file`: a file read or written; `content`: what was written (cut short when long).
+ * - `todos`: the agent's to-do list, each `pending`, `in_progress` or `completed`.
+ * - `search`: a search, and where. `url`: a page fetched.
+ * - `document`: a document written for the user to read (a plan, a walkthrough):
+ *   `title` (else its first heading or file name), `summary`, its Markdown `text`, and
+ *   `requestFeedback` when the agent waits for the user to review it.
+ */
+export type ToolCallDetail =
+  | { type: 'command'; command: string; cwd?: string; exitCode?: number; background?: boolean }
+  | { type: 'diff'; path: string; patch?: string; before?: string; after?: string }
+  | { type: 'file'; path: string; content?: string }
+  | { type: 'todos'; todos: Array<{ text: string; status: 'pending' | 'in_progress' | 'completed' }> }
+  | { type: 'search'; query: string; path?: string }
+  | { type: 'url'; url: string }
+  | {
+      type: 'document';
+      path: string;
+      title?: string;
+      summary?: string;
+      text?: string;
+      requestFeedback?: boolean;
+    };
+
+/**
+ * An image (API 1.2): its bytes (base64, or raw), or a file on the computer in the
+ * chat's folder. PNG, JPEG, GIF and WebP; others are left out.
+ */
+export type HarnessImage = { data: string | Uint8Array; name?: string } | { path: string; name?: string };
+
 export interface ToolHandle {
-  /** More of its output so far (replaces what was shown), or a better title. */
-  update(progress: { output?: string; title?: string }): void;
-  /** It ended: 'done' unless said otherwise. */
-  finish(result?: { status?: 'done' | 'error' | 'denied'; output?: string }): void;
+  /**
+   * More of its output so far (replaces what was shown), or a better title. API 1.2:
+   * its detail (replaced) and more images (added).
+   */
+  update(progress: {
+    output?: string;
+    title?: string;
+    detail?: ToolCallDetail;
+    images?: readonly HarnessImage[];
+  }): void;
+  /**
+   * It ended: 'done' unless said otherwise. API 1.2: its detail, images, and a
+   * command's `exitCode` (one other than 0 is an error, unless `status` says otherwise).
+   */
+  finish(result?: {
+    status?: 'done' | 'error' | 'denied';
+    output?: string;
+    detail?: ToolCallDetail;
+    images?: readonly HarnessImage[];
+    exitCode?: number;
+  }): void;
+}
+
+/** A sub-agent (API 1.2). */
+export interface SubagentCall {
+  /** What it is for, in a few words: its card's title. */
+  title: string;
+  /** What it was asked to do: shown when its card is opened. */
+  prompt?: string;
+  input?: unknown;
+  /** Stops it alone (see `ToolCall.stop`). */
+  stop?(): void | Promise<void>;
+}
+
+/** A sub-agent's card: finish it with its report as `output`. */
+export interface SubagentHandle extends ToolHandle {
+  /** What the sub-agent says and does, shown inside its card (sub-agents of its own too). */
+  readonly emit: AgentEmitter;
 }
 
 export interface PermissionAsk {
@@ -239,6 +476,8 @@ export interface PermissionAsk {
   /** What exactly, e.g. the command. */
   title: string;
   input?: unknown;
+  /** API 1.2. What it would do (a diff to approve), as for a tool call. */
+  detail?: ToolCallDetail;
 }
 
 export interface Question {
@@ -259,7 +498,20 @@ export interface ChatRef {
   agent: string;
   /** The chat's folder. */
   cwd: string;
+  /**
+   * API 1.2. What the chat's agent is doing: as of the call in the daemon's hooks and
+   * commands, kept up to date in the web code's `ChatInfo`.
+   */
+  status: ChatStatus;
+  /** API 1.2. The model the chat uses, when the agent says. */
+  model?: string;
 }
+
+/**
+ * `idle`: waits for a message; `running`: works on a turn; `waiting`: needs the user (an
+ * approval, a question); `exited`: closed; `error`: the agent failed or could not start.
+ */
+export type ChatStatus = 'idle' | 'running' | 'waiting' | 'exited' | 'error';
 
 export interface TurnStart extends ChatRef {
   /** The message, as the agent gets it. */
@@ -345,7 +597,7 @@ export type WebActivate = (wandr: WandrWeb) => ActivateResult | Promise<Activate
 
 /** What a mod's web `activate` gets. */
 export interface WandrWeb {
-  /** The mod API version given to the mod, e.g. "1.1.0". */
+  /** The mod API version given to the mod, e.g. "1.2.0". */
   readonly api: string;
   /** wandr's version on the computer. For messages: decide what to use by `api`. */
   readonly version: string;
@@ -469,6 +721,8 @@ export interface PaneProps {
 
 /** A tool call, for `renderTool`. */
 export interface ToolView {
+  /** API 1.2. The call's id in its chat. */
+  id: string;
   name: string;
   /** One line about it, e.g. the command or the file. */
   title: string;
@@ -476,9 +730,59 @@ export interface ToolView {
   input: unknown;
   /** Its result as text, when there is one (cut short by the daemon when long). */
   output?: string;
+  /** API 1.2. `output` was cut short (its start and end are kept). */
+  outputTruncated?: boolean;
   status: 'running' | 'done' | 'error' | 'denied';
   /** The chat it is in. */
   chatId: string;
+  /** API 1.2. What it does, as the agent described it (see ToolDetail). */
+  detail?: ToolDetail;
+  /** API 1.2. The sub-agent (a "Task" call) it was made by, if any: that call's id. */
+  parentId?: string;
+  /** API 1.2. A command left running in the background: it may outlive its turn. */
+  background: boolean;
+  /** API 1.2. It runs and can be stopped alone, with `stop`. */
+  stoppable: boolean;
+  /** API 1.2. Images in its input or result. */
+  images: readonly ToolImage[];
+  /**
+   * API 1.2. Stops this call alone (only while `stoppable`): the turn goes on. Rejects
+   * with why when it cannot.
+   */
+  stop(): Promise<void>;
+}
+
+/**
+ * What a call does (`ToolView.detail`, API 1.2). A daemon's harness gives it as a
+ * `ToolCallDetail`; diffs come with their counts, documents with their title, and long
+ * texts cut short (`textTruncated`).
+ */
+export type ToolDetail =
+  | { type: 'command'; command: string; cwd?: string; exitCode?: number; background?: boolean }
+  | { type: 'diff'; path: string; /** A unified diff. */ patch: string; added: number; removed: number }
+  | { type: 'file'; path: string; content?: string }
+  | { type: 'todos'; todos: Array<{ text: string; status: 'pending' | 'in_progress' | 'completed' }> }
+  | { type: 'search'; query: string; path?: string }
+  | { type: 'url'; url: string }
+  | {
+      type: 'document';
+      path: string;
+      title: string;
+      summary?: string;
+      text?: string;
+      textTruncated?: boolean;
+      requestFeedback?: boolean;
+    };
+
+/** An image of a tool call (API 1.2): draw it with `ui.Images`, or load it yourself with `url`. */
+export interface ToolImage {
+  id: string;
+  mediaType: string;
+  name?: string;
+  width?: number;
+  height?: number;
+  /** A URL for it in this page (a blob: URL), at most `width` CSS pixels wide when given. */
+  url(width?: number): Promise<string>;
 }
 
 // -------------------------------------------------------------- elements
@@ -549,6 +853,22 @@ export interface Ui {
   Spinner: Component<{ size?: number }>;
   /** A message centered in an empty place: an icon, a title, a line or two. */
   Empty: Component<{ icon?: IconName; title: string; text?: string }>;
+  /**
+   * API 1.2. Code as the chat shows it: highlighted (by `language`, e.g. "ts", "bash",
+   * "json"; guessed when absent), with a Copy button.
+   */
+  Code: Component<{ code: string; language?: string }>;
+  /** API 1.2. A unified diff as the chat shows an edit: numbered, colored lines; `max` lines until "Show more". */
+  Diff: Component<{ patch: string; max?: number }>;
+  /**
+   * API 1.2. A command's output as the chat shows it: monospaced, its ANSI colors drawn
+   * (`ansi: false` shows the text as it is), long output folded. `truncated`: say it was cut short.
+   */
+  Output: Component<{ text: string; ansi?: boolean; truncated?: boolean }>;
+  /** API 1.2. Markdown as the chat shows a message: code highlighted, links, tables. */
+  Markdown: Component<{ text: string }>;
+  /** API 1.2. Images as the chat shows them: thumbnails that open full screen. */
+  Images: Component<{ images: readonly ToolImage[] }>;
   /** Opens a sheet from the bottom with a title and a close button; the function it returns closes it. */
   readonly sheet: (
     content: Component<{ close: () => void }>,

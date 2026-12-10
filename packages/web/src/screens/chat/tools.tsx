@@ -3,7 +3,7 @@ import { useMemo, useState } from 'preact/hooks';
 import type { Signal } from '@preact/signals';
 import type { ChatItem, PreviewServer, ToolDetail, ToolItem } from '@wandr/protocol';
 import { ansiToHtml } from '../../lib/ansi';
-import { rendererOf } from '../../lib/mods';
+import { rendererOf, toolView } from '../../lib/mods';
 import { ModBoundary } from '../../ui/mod-ui';
 import { childrenOf, type ChatState } from '../../lib/state';
 import { picsOf } from '../../lib/images';
@@ -104,7 +104,7 @@ export function summarize(tools: ToolItem[]): string {
 
 // ------------------------------------------------------------ details
 
-function Output({
+export function Output({
   text,
   truncated,
   ansi = true,
@@ -537,14 +537,7 @@ export function ToolRow(props: ToolRowProps): JSX.Element | null {
         what={`tool ${t.name}`}
         fallback={<AppToolRow {...props} />}
       >
-        {h(r.component, {
-          name: t.name,
-          title: t.title,
-          input: t.input,
-          ...(t.output === undefined ? {} : { output: t.output }),
-          status: t.status,
-          chatId: props.sessionId,
-        })}
+        {h(r.component, toolView(t, props.sessionId))}
       </ModBoundary>
     </div>
   );
