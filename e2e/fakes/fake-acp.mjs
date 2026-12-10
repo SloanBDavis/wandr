@@ -32,6 +32,11 @@ const home = process.env.FAKE_ACP_HOME || path.join(os.tmpdir(), 'fake-acp-home'
 const requireAuth = process.env.FAKE_ACP_REQUIRE_AUTH === '1';
 // An agent that can neither load nor resume a session: after a restart it remembers nothing.
 const noResume = process.env.FAKE_ACP_NO_RESUME === '1';
+// An agent that speaks wandr's conventions (docs/mods.md): says so in `initialize`
+// (agentCapabilities._meta.wandr), takes `_wandr/stop_task` and `_wandr/steer`.
+const WANDR = process.env.FAKE_ACP_WANDR === '1';
+/** The MCP servers each session was opened with (not saved: they carry wandr's token). */
+const mcpSeen = new Map();
 // Started as `agy acp` (the Antigravity preset): an agent with no mode that approves everything.
 const MODES = [
   { id: 'default', name: 'Default', description: 'Prompts for approval' },
@@ -208,7 +213,7 @@ let clientCaps = {};
 let authenticated = !requireAuth;
 /** @type {Map<string, {id: string, cwd: string, mode: string, model: string, title: string, history: any[], updatedAt: string}>} */
 const sessions = new Map();
-let current = null; // { sessionId, aborted, steps: Set<toolCallId>, handOver?, work? }
+let current = null; // { sessionId, aborted, steps: Set<toolCallId>, detached: Set<toolCallId>, handOver?, work? }
 const alwaysAllowed = new Set();
 
 const file = (id) => path.join(home, 'sessions', `${id}.json`);
@@ -288,7 +293,10 @@ function ctx(s) {
   const step = (toolCallId, status) => {
     if (toolCallId.includes(':')) return; // a sub-agent's
     if (status === 'pending' || status === 'in_progress') turn.steps.add(toolCallId);
-    else if (status !== undefined) turn.steps.delete(toolCallId);
+    else if (status !== undefined) {
+      turn.steps.delete(toolCallId);
+      turn.detached.delete(toolCallId);
+    }
   };
   return {
     s,
@@ -311,9 +319,12 @@ function ctx(s) {
       step(toolCallId, fields.status);
       update(s, { sessionUpdate: 'tool_call_update', toolCallId, ...fields });
     },
-    /** A command left running in the background is no step of the turn any more. */
+    /**
+     * A command left running in the background (agy's run_command past its
+     * WaitMsBeforeAsync): still a step of the turn, a running one, until it ends.
+     */
     detach(toolCallId) {
-      turn.steps.delete(toolCallId);
+      turn.detached.add(toolCallId);
     },
     /** Ask for permission. Resolves 'allow' | 'always' | 'deny' | 'cancelled'. */
     async permission(toolCall, auto) {
@@ -437,6 +448,7 @@ async function delegate(c) {
   c.toolUpdate(id, { name: 'invoke_subagent', status: 'completed', rawInput });
   await c.say('I have delegated that to a research subagent. ');
   const sub = randomUUID();
+  c.s.lastSub = sub;
   for (const [cmd, out] of [
     ['ls src', 'main.js\r\nmath.js\r\n'],
     ['head -3 src/math.js', 'export function add(a, b) {\r\n'],
@@ -531,6 +543,157 @@ async function stopSubagents(c) {
   await c.say('Stopped the worker.');
 }
 
+// ------------------------------------------- wandr's conventions (docs/mods.md)
+
+/** The MCP servers the session was opened with: their names, commands, and their env's names. */
+async function mcpServers(c) {
+  const seen = (mcpSeen.get(c.s.id) ?? []).map((m) => ({
+    name: m.name,
+    command: path.basename(String(m.command)),
+    args: m.args?.length ?? 0,
+    env: (m.env ?? []).map((e) => e.name),
+  }));
+  await c.say(`MCP servers: ${JSON.stringify(seen)}`);
+}
+
+/**
+ * A command in a client terminal that is over before the call names its terminal: what it
+ * printed comes only from the client's record of it. The call ends with no output of its own.
+ */
+async function fastTerminal(c) {
+  if (!clientCaps.terminal) {
+    await c.say('This client has no terminals.');
+    return;
+  }
+  const id = `call_${randomUUID().slice(0, 8)}`;
+  c.tool(id, { title: 'printf', kind: 'execute', status: 'in_progress', rawInput: { command: 'printf' } });
+  const command = "printf 'early bird été\\n'; exit 3";
+  const t = await request('terminal/create', { sessionId: c.s.id, command, cwd: c.s.cwd });
+  const terminalId = t.result.terminalId;
+  const exit = await request('terminal/wait_for_exit', { sessionId: c.s.id, terminalId });
+  c.toolUpdate(id, { status: 'in_progress', content: [{ type: 'terminal', terminalId }] });
+  await request('terminal/release', { sessionId: c.s.id, terminalId });
+  c.toolUpdate(id, { status: exit.result.exitCode === 0 ? 'completed' : 'failed' });
+  await c.say(`The command exited with ${exit.result.exitCode}.`);
+}
+
+/** Calls it stops alone when asked (`_wandr/stop_task`), by toolCallId. */
+const stoppable = new Map();
+
+/**
+ * A watcher at work in the background whose toolCallId is a long signature (as some models
+ * make them), marked `background` and `stoppable`: it runs until `_wandr/stop_task` (or 30 s).
+ */
+async function longCallId(c) {
+  const id = `sig_${'Zx9'.repeat(100)}_${randomUUID()}`;
+  const meta = { wandr: { background: true, stoppable: true } };
+  c.tool(id, {
+    title: 'watch the build',
+    kind: 'execute',
+    status: 'in_progress',
+    rawInput: { command: 'watch the build' },
+    _meta: meta,
+  });
+  c.detach(id);
+  const s = c.s;
+  const j = job('command', async (stopped) => {
+    const killed = await Promise.race([sleep(30_000).then(() => false), stopped]);
+    stoppable.delete(id);
+    c.toolUpdate(id, {
+      status: killed ? 'failed' : 'completed',
+      rawOutput: { output: killed ? 'Stopped on request.' : 'Build watched.' },
+      _meta: meta,
+    });
+    update(s, {
+      sessionUpdate: 'agent_message_chunk',
+      messageId: randomUUID(),
+      content: { type: 'text', text: killed ? 'The watcher stopped.' : 'The watcher is done.' },
+    });
+  });
+  stoppable.set(id, j);
+  await c.say('Watching the build in the background.');
+}
+
+/**
+ * A helper (`_meta.wandr.role: "subagent"`) whose calls and messages say whose they are
+ * (`_meta.wandr.parentToolCallId`; its message the same at the top of `_meta`). Its call ends
+ * with no output: its last message is its report.
+ */
+async function nestedHelper(c) {
+  const task = `call_${randomUUID().slice(0, 8)}`;
+  c.tool(task, {
+    title: 'Research the parser',
+    kind: 'other',
+    status: 'in_progress',
+    rawInput: { description: 'Research the parser', prompt: 'Find why the parser drops rows.' },
+    _meta: { wandr: { role: 'subagent' } },
+  });
+  const child = `call_${randomUUID().slice(0, 8)}`;
+  const own = { wandr: { parentToolCallId: task } };
+  c.tool(child, {
+    title: 'grep timezone src',
+    kind: 'search',
+    status: 'in_progress',
+    rawInput: { pattern: 'timezone' },
+    _meta: own,
+  });
+  await sleep(300);
+  c.toolUpdate(child, { status: 'completed', rawOutput: { output: 'src/parse.js:12' }, _meta: own });
+  const messageId = randomUUID();
+  for (const w of ['The parser ', 'drops rows ', 'with a timezone.'])
+    update(c.s, {
+      sessionUpdate: 'agent_message_chunk',
+      messageId,
+      content: { type: 'text', text: w },
+      _meta: { parentToolCallId: task },
+    });
+  await sleep(200);
+  c.toolUpdate(task, { status: 'completed' });
+  await c.say('The helper is done.');
+}
+
+/**
+ * Slow work in steps; a message steered into it (`_wandr/steer`) is taken between two
+ * steps, said back, and the turn goes on.
+ */
+async function workSlowly(c) {
+  for (let n = 1; n <= 4; n++) {
+    await c.say(`Step ${n} done. `);
+    await sleep(1000);
+    for (const text of current?.steered?.splice(0) ?? []) await c.say(`Noted: ${text}. `);
+  }
+  await c.say('All steps done.');
+}
+
+/** `_wandr/steer`: a message for the turn that runs, answered once it is taken. */
+async function steer(id, params) {
+  if (!WANDR) return rpcError(id, -32601, 'Method not found: _wandr/steer');
+  const turn = current;
+  if (!turn || turn.sessionId !== params.sessionId) return rpcError(id, -32000, 'No turn is running');
+  const text = (params.prompt ?? []).map((b) => (b.type === 'text' ? b.text : '')).join('');
+  turn.steered ??= [];
+  turn.steered.push(text);
+  // Taken at the next step: answered then (the fake answers at once).
+  return result(id, {});
+}
+
+/**
+ * agy waking the sub-agent of an earlier turn (`delegate`, its conversation id kept in the
+ * session): one more call under its prefix.
+ */
+async function askHelperAgain(c) {
+  const sub = c.s.lastSub;
+  if (sub === undefined) {
+    await c.say('There is no helper to ask.');
+    return;
+  }
+  const call = `${sub}:call_${randomUUID().slice(0, 8)}`;
+  c.tool(call, { name: 'run_command', title: 'ls test', kind: 'execute', status: 'in_progress' });
+  await sleep(300);
+  c.toolUpdate(call, { status: 'completed', rawOutput: { output: 'math.test.js', exit_code: 0 } });
+  await c.say('The helper looked again.');
+}
+
 /**
  * Sub-agents and commands at work in the background: every turn waits for them (as agy's
  * do). As agy (since 1.5.10), session/cancel stops them all.
@@ -623,7 +786,7 @@ async function helpersAndAStep(c) {
   fs.writeFileSync(log, 'tick 1\n');
   await sleep(600);
   c.detach(id);
-  tickLoop(c, id, log, [3000, 3000, 3000, 3000, 3000, 3000]);
+  tickLoop(c, id, log, [3000, 3000, 3000]);
   await c.say('Started a log watcher and the watch command. Now checking the build myself.');
   const step = `call_${randomUUID().slice(0, 8)}`;
   const stepInput = { CommandLine: 'sleep 6', toolSummary: 'Build' };
@@ -656,10 +819,12 @@ async function terminalInBackground(c) {
   }
   const id = `call_${randomUUID().slice(0, 8)}`;
   const command = 'while true; do echo serving; sleep 1; done';
-  c.tool(id, { title: 'serve', kind: 'execute', status: 'in_progress', rawInput: { command } });
+  // Marked as work that goes on in the background (wandr's `_meta.wandr.background`).
+  const meta = { wandr: { background: true } };
+  c.tool(id, { title: 'serve', kind: 'execute', status: 'in_progress', rawInput: { command }, _meta: meta });
   const t = await request('terminal/create', { sessionId: c.s.id, command, cwd: c.s.cwd });
   const terminalId = t.result.terminalId;
-  c.toolUpdate(id, { status: 'in_progress', content: [{ type: 'terminal', terminalId }] });
+  c.toolUpdate(id, { status: 'in_progress', content: [{ type: 'terminal', terminalId }], _meta: meta });
   c.detach(id);
   await c.say('Started the server in a terminal.');
   const s = c.s;
@@ -1040,7 +1205,20 @@ function grokJob(run) {
 }
 
 const note = (method, params) => send({ method, params });
-const childUpdate = (sid, upd, via = 'session/update') => note(via, { sessionId: sid, update: upd });
+/** An update of a sub-agent's session; kept in the parent's history, for session/load to replay. */
+/**
+ * @param {string} sid
+ * @param {object} upd
+ * @param {string} [via]
+ * @param {{ history: object[] }} [parent] the session whose history keeps it
+ */
+function childUpdate(sid, upd, via, parent) {
+  note(via ?? 'session/update', { sessionId: sid, update: upd });
+  if (parent) {
+    parent.history.push({ ...upd, childSessionId: sid });
+    save(parent);
+  }
+}
 const grokOptions3 = [
   { optionId: 'allow-once', name: 'Allow', kind: 'allow_once' },
   { optionId: 'allow-always', name: 'Always allow', kind: 'allow_always' },
@@ -1055,8 +1233,10 @@ const grokYolo = (s) => s.mode === 'always-approve';
  * command in its session, and about another under the parent's session id (that call is never
  * reported again); then it is done, and the parent wakes on that news with a turn of its own.
  */
-async function grokSubagent(c) {
+async function grokSubagent(c, text = '') {
   const s = c.s;
+  // A sub-agent whose news of its end carries no result: its last message is its report.
+  const quiet = /quiet/i.test(text);
   const id = `call_${randomUUID().slice(0, 8)}`;
   const subId = randomUUID();
   const childSid = `child_${randomUUID().slice(0, 8)}`;
@@ -1089,6 +1269,17 @@ async function grokSubagent(c) {
         parentToolCallId: id,
       },
     });
+    // Its brief, as the first message of its session.
+    childUpdate(
+      childSid,
+      {
+        sessionUpdate: 'user_message_chunk',
+        messageId: randomUUID(),
+        content: { type: 'text', text: rawInput.prompt },
+      },
+      'session/update',
+      s,
+    );
     // A command in its own session, asked about there.
     const a = `call_${randomUUID().slice(0, 8)}`;
     const callA = {
@@ -1098,7 +1289,7 @@ async function grokSubagent(c) {
       status: 'pending',
       rawInput: { command: 'ls src' },
     };
-    childUpdate(childSid, { sessionUpdate: 'tool_call', ...callA }, 'x.ai/session/update');
+    childUpdate(childSid, { sessionUpdate: 'tool_call', ...callA }, 'x.ai/session/update', s);
     const okA = grokYolo(s)
       ? true
       : (
@@ -1109,16 +1300,26 @@ async function grokSubagent(c) {
           })
         )?.result?.outcome?.optionId?.startsWith('allow');
     if (await halt()) return;
-    childUpdate(childSid, { sessionUpdate: 'tool_call_update', toolCallId: a, status: 'in_progress' });
+    childUpdate(
+      childSid,
+      { sessionUpdate: 'tool_call_update', toolCallId: a, status: 'in_progress' },
+      undefined,
+      s,
+    );
     await sleep(300);
-    childUpdate(childSid, {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: a,
-      status: okA ? 'completed' : 'failed',
-      content: [
-        { type: 'content', content: { type: 'text', text: okA ? 'main.js\nmath.js\n' : 'Rejected' } },
-      ],
-    });
+    childUpdate(
+      childSid,
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: a,
+        status: okA ? 'completed' : 'failed',
+        content: [
+          { type: 'content', content: { type: 'text', text: okA ? 'main.js\nmath.js\n' : 'Rejected' } },
+        ],
+      },
+      undefined,
+      s,
+    );
     // One asked about under the parent's id, for a call nobody reports: nothing ends it.
     if (!grokYolo(s)) {
       const b = `call_${randomUUID().slice(0, 8)}`;
@@ -1137,11 +1338,12 @@ async function grokSubagent(c) {
     }
     const messageId = randomUUID();
     for (const w of ['Found ', 'main.js ', 'and ', 'math.js.'])
-      childUpdate(childSid, {
-        sessionUpdate: 'agent_message_chunk',
-        messageId,
-        content: { type: 'text', text: w },
-      });
+      childUpdate(
+        childSid,
+        { sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text: w } },
+        undefined,
+        s,
+      );
     if (await Promise.race([stopped, sleep(1500).then(() => false)])) return;
     note('x.ai/session_notification', {
       sessionId: s.id,
@@ -1149,7 +1351,7 @@ async function grokSubagent(c) {
         type: 'subagent_completed',
         subagentId: subId,
         status: 'completed',
-        result: 'src has main.js and math.js.',
+        ...(quiet ? {} : { result: 'src has main.js and math.js.' }),
       },
     });
     await grokWake(
@@ -1444,7 +1646,7 @@ const GROK_SCENARIOS = [
     (c) => c.say(`Permission mode: **${c.s.mode}**; _meta: ${JSON.stringify(c.s.meta ?? {})}`),
   ],
   [/how were you started/i, (c) => c.say(`Started with: ${argv.join(' ')}`)],
-  [/spawn a subagent/i, grokSubagent],
+  [/spawn a (?:quiet )?subagent/i, grokSubagent],
   [/ask the cursor way/i, (c) => grokAsk(c, 'cursor')],
   [/ask me/i, (c) => grokAsk(c, 'xai')],
   [/plan the cursor way/i, (c) => grokPlan(c, 'cursor')],
@@ -1462,6 +1664,12 @@ const COMMANDS = [
 ];
 
 const SCENARIOS = [
+  [/mcp servers/i, mcpServers],
+  [/fast terminal/i, fastTerminal],
+  [/long call id/i, longCallId],
+  [/nested helper/i, nestedHelper],
+  [/work slowly/i, workSlowly],
+  [/ask the helper again/i, askHelperAgain],
   [
     /^\/help\b/,
     async (c) => {
@@ -1567,6 +1775,9 @@ const SCENARIOS = [
  */
 const EXECUTOR_ERROR =
   '⚠ agent executor error: expected pending tool step at index 3, got status CORTEX_STEP_STATUS_DONE';
+/** The same for a prompt that came in while a command it left running in the background ran (agy, seen for real). */
+const EXECUTOR_ERROR_RUNNING =
+  '⚠ agent executor error: expected pending tool step at index 3, got status CORTEX_STEP_STATUS_RUNNING';
 
 async function prompt(id, params) {
   const s = sessions.get(params.sessionId);
@@ -1574,10 +1785,13 @@ async function prompt(id, params) {
   // What the agent is still doing when this prompt comes in (agy): this one waits for it.
   let busy = Promise.resolve();
   let midStep = false;
+  let running = false;
   if (current?.handOver) {
     // agy answers the open prompt first, then starts on this one: at once when it has said
     // its piece, else once the step it is on is done (agy 1.5.18 takes a prompt at any time).
     midStep = AGY && current.steps.size > 0;
+    // The open step is a command it left running in the background.
+    running = midStep && [...current.steps].every((t) => current.detached.has(t));
     busy = current.work ?? busy;
     current.handOver();
     await sleep(20);
@@ -1591,7 +1805,7 @@ async function prompt(id, params) {
     content: { type: 'text', text },
   });
   if (s.title === '') s.title = text.slice(0, 60);
-  const mine = { sessionId: s.id, aborted: false, steps: new Set() };
+  const mine = { sessionId: s.id, aborted: false, steps: new Set(), detached: new Set() };
   current = mine;
   const handedOver = new Promise((resolve) => (mine.handOver = resolve));
   // Before its work is over, only agy takes the next prompt.
@@ -1610,7 +1824,7 @@ async function prompt(id, params) {
       const found =
         (GROK ? GROK_SCENARIOS.find(([re]) => re.test(text)) : undefined) ??
         SCENARIOS.find(([re]) => re.test(text));
-      if (midStep) await c.say(EXECUTOR_ERROR);
+      if (midStep) await c.say(running ? EXECUTOR_ERROR_RUNNING : EXECUTOR_ERROR);
       else if (found) await found[1](c, text);
       else {
         const images = (params.prompt ?? []).filter((b) => b.type === 'image').map((b) => b.mimeType);
@@ -1699,6 +1913,7 @@ async function onMessage(msg) {
           promptCapabilities: { image: true, audio: false, embeddedContext: true },
           mcpCapabilities: { http: false, sse: false },
           sessionCapabilities: noResume ? {} : { list: {}, resume: {}, close: {} },
+          ...(WANDR ? { _meta: { wandr: { shortName: 'Conv', stopTask: true, steer: true } } } : {}),
         },
         authMethods: GROK
           ? [{ id: 'grok.com', name: 'Grok.com', description: 'Sign in with Grok.com' }]
@@ -1736,6 +1951,7 @@ async function onMessage(msg) {
         updatedAt: new Date().toISOString(),
       };
       metaMode(s, params['_meta']);
+      mcpSeen.set(s.id, params.mcpServers);
       sessions.set(s.id, s);
       save(s);
       result(id, { sessionId: s.id, ...sessionState(s) });
@@ -1762,10 +1978,12 @@ async function onMessage(msg) {
       if (!stored) return rpcError(id, -32002, `Session ${params.sessionId} not found`);
       stored.cwd = params.cwd ?? stored.cwd;
       metaMode(stored, params['_meta']);
+      mcpSeen.set(stored.id, params.mcpServers);
       sessions.set(stored.id, stored);
       if (method === 'session/load') {
-        for (const upd of stored.history) {
-          send({ method: 'session/update', params: { sessionId: stored.id, update: upd } });
+        // A sub-agent's updates are replayed in its own session (unified Grok Build).
+        for (const { childSessionId, ...upd } of stored.history) {
+          send({ method: 'session/update', params: { sessionId: childSessionId ?? stored.id, update: upd } });
           await sleep(2);
         }
       }
@@ -1791,9 +2009,10 @@ async function onMessage(msg) {
     case 'session/close':
       sessions.delete(params.sessionId);
       return result(id, {});
-    case '_x.ai/session/fork': {
+    case 'x.ai/session/fork': {
       // Unified Grok Build: a copy of a conversation, on disk under a new id, which the client
-      // then opens (session/load). It has no ACP session/fork.
+      // then opens (session/load). It has no ACP session/fork, and the ACP spelling of the
+      // extension (`_x.ai/session/fork`) is "Method not found", as seen with Grok Build.
       if (!GROK) return rpcError(id, -32601, `Method not found: ${method}`);
       const from = sessions.get(params.sourceSessionId) ?? loadStored(params.sourceSessionId);
       if (!from) return rpcError(id, -32603, `Internal error: session ${params.sourceSessionId} not found`);
@@ -1847,6 +2066,15 @@ async function onMessage(msg) {
     }
     case 'session/prompt':
       return prompt(id, params);
+    case '_wandr/stop_task': {
+      // Stops one call it marked `stoppable` alone; its own update says how it ended.
+      const j = WANDR ? stoppable.get(params.toolCallId) : undefined;
+      if (!j) return rpcError(id, -32602, `No such task: ${params.toolCallId}`);
+      j.stop();
+      return result(id, {});
+    }
+    case '_wandr/steer':
+      return steer(id, params);
     case 'session/cancel':
       if (current && current.sessionId === params.sessionId) current.aborted = true;
       // agy 1.5.10: "canceling or closing now stops" the session's sub-agents and background tasks.
