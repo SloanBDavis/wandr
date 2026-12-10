@@ -5,6 +5,7 @@ import {
   type AgentId,
   type CreateSessionParams,
   type HistoryQuery,
+  type HostSettings,
   type PermissionMode,
   type ResumableSession,
   type SessionInfo,
@@ -12,7 +13,7 @@ import {
   type SessionWorktree,
 } from '@wandr/protocol';
 import { agentDisplayName, listAdapters, type AdapterRegistry, type McpServer } from '../agents/types.ts';
-import { envFlag, type StatePaths } from '../config.ts';
+import { envFlag, SettingsFile, type StatePaths } from '../config.ts';
 import { assertDirectory, expandPath } from '../fs-list.ts';
 import { createWorktree, removeWorktree } from '../git/worktrees.ts';
 import { HistoryService, type KnownSession } from '../history/service.ts';
@@ -31,6 +32,13 @@ import type { AttentionReason, ChangeKind, ChatMods, PersistedSession, SessionHo
 
 const STRUCTURE_DEBOUNCE_MS = 30;
 const ACTIVITY_DEBOUNCE_MS = 1000;
+/**
+ * How often activity alone (a newer preview and time) is saved. What else changes is
+ * saved at once; shutting down saves everything.
+ */
+const ACTIVITY_SAVE_MS = 15_000;
+/** A chat followed from another app that no phone opened in this long is let go (see pruneUnopened). */
+const UNOPENED_KEEP_MS = 30 * 24 * 60 * 60_000;
 /** What an agent offers when it does not say (SessionInfo.permissionModes). */
 const DEFAULT_MODES: PermissionMode[] = ['default', 'acceptEdits', 'plan', 'bypassPermissions'];
 const LOGIN_SHELLS = new Set(['bash', 'zsh', 'fish', 'sh', 'ksh', 'dash', 'tcsh', 'csh']);
@@ -73,6 +81,7 @@ export class SessionManager implements SessionHost {
   private readonly writer: JsonWriter;
   private structureTimer: ReturnType<typeof setTimeout> | undefined;
   private activityTimer: ReturnType<typeof setTimeout> | undefined;
+  private activitySaveTimer: ReturnType<typeof setTimeout> | undefined;
   readonly images: ImageStore;
   readonly historyIndex: HistoryService;
   /** Slash commands per agent known without a session (AgentInfo.commands), set by the host info. */
@@ -82,6 +91,8 @@ export class SessionManager implements SessionHost {
     private readonly paths: StatePaths,
     private readonly adapters: AdapterRegistry,
     private readonly events: ManagerEvents,
+    /** wandr's settings on this computer (HostInfo.settings). */
+    private readonly settingsFile: SettingsFile,
   ) {
     this.images = new ImageStore(paths.images);
     this.historyIndex = new HistoryService(paths, adapters);
@@ -96,7 +107,7 @@ export class SessionManager implements SessionHost {
     adapters: AdapterRegistry,
     events: ManagerEvents,
   ): Promise<SessionManager> {
-    const m = new SessionManager(paths, adapters, events);
+    const m = new SessionManager(paths, adapters, events, await SettingsFile.load(paths.settings));
     const data = await readJson(paths.sessions);
     const list =
       typeof data === 'object' && data !== null && 'sessions' in data && Array.isArray(data.sessions)
@@ -114,11 +125,48 @@ export class SessionManager implements SessionHost {
               : TerminalSession.restore(raw, m.terminalDeps());
       m.sessions.set(raw.info.id, s);
     }
+    await m.pruneUnopened();
     // Record the restored (jumped) seqs before any client can see them. Otherwise a
     // crash before the next write restores the same seqs again, over a transcript
     // that changed in between, and `afterSeq` resumes replay onto a stale base.
     if (m.sessions.size > 0) await m.writer.flush();
     return m;
+  }
+
+  /**
+   * Chats followed from another app (Cursor's) that no phone ever opened, with nothing
+   * new for UNOPENED_KEEP_MS: let go, with their files. Hundreds pile up otherwise, each
+   * in every session list. Should the conversation go on in that app, it is followed
+   * again as a new chat.
+   */
+  private async pruneUnopened(): Promise<void> {
+    const before = Date.now() - UNOPENED_KEEP_MS;
+    const stale = [...this.sessions.values()].filter(
+      (s) =>
+        s instanceof ChatSession &&
+        s.info.unopened === true &&
+        s.info.updatedAt < before &&
+        s.info.queued === undefined &&
+        s.info.parentId === undefined &&
+        this.adapters[s.info.agent ?? DEFAULT_AGENT]?.external === true &&
+        this.sideChats(s.info.id).length === 0,
+    );
+    if (stale.length === 0) return;
+    for (const s of stale) this.sessions.delete(s.info.id);
+    log.info(`let go of ${stale.length} chat(s) followed from another app and never opened here`);
+    // No message went to them from here: they have no snapshots in a repository to remove.
+    await Promise.all(stale.map((s) => s.removeFiles({ snapshots: false }).catch(() => undefined)));
+  }
+
+  /** wandr's settings on this computer, as they apply now. */
+  settings(): HostSettings {
+    return this.settingsFile.get();
+  }
+
+  async setSettings(patch: Partial<HostSettings>): Promise<HostSettings> {
+    if (patch.checkpoints === true && envFlag('WANDR_NO_CHECKPOINTS'))
+      throw new UserError('Snapshots are switched off on the computer (WANDR_NO_CHECKPOINTS).');
+    return this.settingsFile.set(patch);
   }
 
   /** wandr's own tools for agents (set by the daemon): MCP servers for a chat. */
@@ -136,8 +184,8 @@ export class SessionManager implements SessionHost {
       images: this.images,
       // Looked up when an agent starts: chats restored at load are made before the daemon sets it.
       tools: (chatId) => this.agentTools?.(chatId) ?? [],
-      // A switch for repositories where even a quick snapshot costs too much.
-      checkpoints: !envFlag('WANDR_NO_CHECKPOINTS'),
+      // A setting, for repositories where even a quick snapshot costs too much.
+      checkpoints: () => this.settingsFile.get().checkpoints,
       // Looked up when used, like the tools.
       mods: () => this.mods,
     };
@@ -154,10 +202,11 @@ export class SessionManager implements SessionHost {
       this.writer.schedule();
       this.structureTimer ??= setTimeout(() => this.broadcast(), STRUCTURE_DEBOUNCE_MS);
     } else {
-      this.activityTimer ??= setTimeout(() => {
+      this.activityTimer ??= setTimeout(() => this.broadcast(), ACTIVITY_DEBOUNCE_MS);
+      this.activitySaveTimer ??= setTimeout(() => {
+        this.activitySaveTimer = undefined;
         this.writer.schedule();
-        this.broadcast();
-      }, ACTIVITY_DEBOUNCE_MS);
+      }, ACTIVITY_SAVE_MS);
     }
   }
 
@@ -465,6 +514,7 @@ export class SessionManager implements SessionHost {
     this.asides.clear();
     const all = [...this.sessions.values()];
     await Promise.all(all.map((s) => s.persist().catch((err: unknown) => log.warn('persist failed', err))));
+    clearTimeout(this.activitySaveTimer);
     await this.writer.flush();
     await Promise.all([
       ...all.map((s) => s.dispose().catch((err: unknown) => log.warn('dispose failed', err))),
