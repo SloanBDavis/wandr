@@ -2,6 +2,7 @@ import type { ComponentChildren, JSX, TargetedPointerEvent } from 'preact';
 import { signal } from '@preact/signals';
 import { useEffect, useLayoutEffect, useRef } from 'preact/hooks';
 import { haptic } from '../lib/util';
+import { desktop } from './drawer';
 import { Icon, type IconName } from './icons';
 
 export interface SwipeAction {
@@ -67,7 +68,9 @@ export function SwipeRow({
   }, [isOpen, width]);
 
   const onDown = (e: PointerEvent): void => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    // On a computer a mouse drag is not a swipe: it selects or drags the row to a tile, and the
+    // row's actions are its hover buttons and its menu instead.
+    if (e.pointerType === 'mouse' && (e.button !== 0 || desktop.peek())) return;
     gestureRef.current = {
       x0: e.clientX,
       y0: e.clientY,

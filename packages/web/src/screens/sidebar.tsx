@@ -14,7 +14,7 @@ import { MAX_PANES, openBeside, openIds, openNew, panes, route, savedIds } from 
 import { canPairPhone, pairPhone } from '../lib/shell';
 import { conn, host, isDemo, queueHeld, sessions, sessionsLoaded } from '../lib/state';
 import { basename, relTime } from '../lib/util';
-import { SESSION_DRAG, closeDrawer, sessionDragging, wide } from '../ui/drawer';
+import { SESSION_DRAG, closeDrawer, compact, desktop, sessionDragging, wide } from '../ui/drawer';
 import { GlassButton } from '../ui/glass';
 import { Glyph, glyphOf } from '../ui/glyph';
 import { Icon, Spinner } from '../ui/icons';
@@ -285,7 +285,7 @@ function SessionRow({
           class="sb-glyph"
           title={s.kind === 'pane' ? paneLabel(s) : (KIND_LABEL[s.kind] ?? agentLabel(s, host.value))}
         >
-          <Glyph kind={glyphOf(s)} size={34} />
+          <Glyph kind={glyphOf(s)} size={compact.value ? 24 : 34} />
         </span>
         <span class="sb-main">
           <span class="sb-top">
@@ -313,7 +313,53 @@ function SessionRow({
           </span>
         </span>
       </button>
+      {desktop.value && <RowActions s={s} open={open || active} />}
     </SwipeRow>
+  );
+}
+
+/**
+ * With a pointer, a row's actions are buttons over its end while the pointer is on it, where a
+ * phone swipes or long-presses: the same actions as its menu (Open beside, Archive, and the menu).
+ * The keyboard has them on the row itself (⌘⏎, ⌫, the menu key), so they take no Tab stops.
+ */
+function RowActions({ s, open }: { s: SessionInfo; open: boolean }): JSX.Element {
+  const beside = wide.value && !open;
+  return (
+    <span class="sb-actions" data-testid="session-actions">
+      {beside && (
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label={panes.value.length < MAX_PANES ? 'Open beside' : 'Open in this pane'}
+          title={panes.value.length < MAX_PANES ? 'Open beside' : 'Open in this pane'}
+          data-testid="session-open-beside"
+          onClick={() => openBeside({ name: 'session', id: s.id })}
+        >
+          <Icon name="split" size={15} stroke={2} />
+        </button>
+      )}
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label="Archive"
+        title="Archive"
+        data-testid="session-hover-archive"
+        onClick={() => void archiveSession(s)}
+      >
+        <Icon name="archive" size={15} stroke={2} />
+      </button>
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label="More"
+        title="More"
+        data-testid="session-more"
+        onClick={(e) => rowMenu(e.currentTarget, s)}
+      >
+        <Icon name="ellipsis" size={15} stroke={2.2} />
+      </button>
+    </span>
   );
 }
 

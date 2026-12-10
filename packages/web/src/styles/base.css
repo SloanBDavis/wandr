@@ -279,19 +279,6 @@ textarea {
   opacity: 1;
 }
 
-.edge-fade.bottom {
-  top: auto;
-  bottom: 0;
-  height: calc(var(--safe-bottom) + 90px);
-  background: linear-gradient(
-    to top,
-    var(--edge-bg, var(--bg)) 0%,
-    color-mix(in srgb, var(--edge-bg, var(--bg)) 80%, transparent) 40%,
-    transparent 100%
-  );
-  opacity: 1;
-}
-
 .grouped .edge-fade {
   --edge-bg: var(--bg-grouped);
 }

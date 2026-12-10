@@ -100,20 +100,30 @@ test('the sidebar resizes by its edge, the computer opens as a dialog, the conte
 }) => {
   await asMacApp(phone);
   const sidebar = phone.testId('sidebar');
-  expect((await sidebar.boundingBox())?.width).toBe(320);
+  // A desktop app's column at first (the compact density).
+  expect((await sidebar.boundingBox())?.width).toBe(256);
   const edge = phone.testId('sidebar-resizer');
   const at = await edge.boundingBox();
   if (at === null) throw new Error('no resizer');
   await phone.page.mouse.move(at.x + at.width / 2, 400);
   await phone.page.mouse.down();
-  await phone.page.mouse.move(250, 400, { steps: 5 });
+  await phone.page.mouse.move(300, 400, { steps: 5 });
   await phone.page.mouse.up();
-  expect((await sidebar.boundingBox())?.width).toBe(250);
+  expect((await sidebar.boundingBox())?.width).toBe(300);
   // Kept for next time, within its limits.
   await phone.page.reload();
   await expect(phone.testId('conn-state')).toHaveAttribute('data-status', 'open');
-  expect((await sidebar.boundingBox())?.width).toBe(250);
-  expect((await phone.page.locator('.main').boundingBox())?.x).toBe(250);
+  expect((await sidebar.boundingBox())?.width).toBe(300);
+  expect((await phone.page.locator('.main').boundingBox())?.x).toBe(300);
+  // A double-click: the usual width again.
+  await edge.dblclick();
+  expect((await sidebar.boundingBox())?.width).toBe(256);
+  await edge.focus();
+  await phone.page.keyboard.press('ArrowLeft');
+  expect((await sidebar.boundingBox())?.width).toBe(240);
+  await phone.page.reload();
+  await expect(phone.testId('conn-state')).toHaveAttribute('data-status', 'open');
+  expect((await sidebar.boundingBox())?.width).toBe(240);
 
   // "This computer" is a dialog in the middle of the window, not a phone's sheet.
   // Clicked at its top edge, right under the window's strip.
@@ -301,6 +311,8 @@ test('Settings: Beta versions switches the app to betas and offers the newest on
 test('tiles: chats side by side, opened from the sidebar, kept for next time, closed one by one', async ({
   phone,
 }) => {
+  // The sidebar as a user left it, 320 wide: the main area is 960, the sizes below are of that.
+  await phone.page.evaluate(() => localStorage.setItem('pc.sidebarWidth', '320'));
   await asMacApp(phone);
   const panes = phone.testId('pane');
   const focusedPane = phone.page.locator('.pane.focused');

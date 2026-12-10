@@ -45,23 +45,24 @@ The demo host also has Antigravity not installed, slash commands, and All-chats 
 
 ## Sidebar
 
-| id                                                              | element                                                                                                                       |
-| --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `open-computer`                                                 | host name + connection, opens "This computer"                                                                                 |
-| `conn-state`                                                    | connection label [`data-status`: connecting, unreachable, open, reconnecting, offline, unauthorized, outdated; `data-secure`] |
-| `conn-retry`                                                    | Retry while reconnecting, offline or unreachable; Reload when outdated                                                        |
-| `sidebar-new-chat`                                              | New chat                                                                                                                      |
-| `demo-banner`                                                   | demo notice                                                                                                                   |
-| `section-waiting`, `section-chats`                              | "Needs you" and the other chats                                                                                               |
-| `session-row`                                                   | a row [`data-session-id`, `data-status`, `data-agent` (agent id, agent sessions only)]                                        |
-| `session-unread`                                                | unread dot inside a row                                                                                                       |
-| `session-split-mark`                                            | in a row: one of the tiles put away, which clicking it brings back (wide layouts)                                             |
-| `session-archive`                                               | swipe action (a full swipe runs it)                                                                                           |
-| `row-menu`, `menu-rename`, `menu-archive`, `menu-delete`        | long-press / right-click menu of a row                                                                                        |
-| `sessions-empty`                                                | no chats yet                                                                                                                  |
-| `rename-dialog`, `rename-dialog-input`, `rename-dialog-confirm` | rename alert                                                                                                                  |
-| `delete-dialog`, `delete-dialog-confirm`                        | delete confirmation                                                                                                           |
-| `stop-all-dialog`, `stop-all-dialog-confirm`                    | Stop of an agent that also stops its background work (AgentInfo.stopsBackground)                                              |
+| id                                                                                | element                                                                                                                       |
+| --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `open-computer`                                                                   | host name + connection, opens "This computer"                                                                                 |
+| `conn-state`                                                                      | connection label [`data-status`: connecting, unreachable, open, reconnecting, offline, unauthorized, outdated; `data-secure`] |
+| `conn-retry`                                                                      | Retry while reconnecting, offline or unreachable; Reload when outdated                                                        |
+| `sidebar-new-chat`                                                                | New chat                                                                                                                      |
+| `demo-banner`                                                                     | demo notice                                                                                                                   |
+| `section-waiting`, `section-chats`                                                | "Needs you" and the other chats                                                                                               |
+| `session-row`                                                                     | a row [`data-session-id`, `data-status`, `data-agent` (agent id, agent sessions only)]                                        |
+| `session-unread`                                                                  | unread dot inside a row                                                                                                       |
+| `session-split-mark`                                                              | in a row: one of the tiles put away, which clicking it brings back (wide layouts)                                             |
+| `session-archive`                                                                 | swipe action (a full swipe runs it)                                                                                           |
+| `session-actions`, `session-open-beside`, `session-hover-archive`, `session-more` | on a computer: a row's buttons under the pointer (Open beside only in two columns, for a chat not open)                       |
+| `row-menu`, `menu-rename`, `menu-archive`, `menu-delete`                          | long-press / right-click menu of a row                                                                                        |
+| `sessions-empty`                                                                  | no chats yet                                                                                                                  |
+| `rename-dialog`, `rename-dialog-input`, `rename-dialog-confirm`                   | rename alert                                                                                                                  |
+| `delete-dialog`, `delete-dialog-confirm`                                          | delete confirmation                                                                                                           |
+| `stop-all-dialog`, `stop-all-dialog-confirm`                                      | Stop of an agent that also stops its background work (AgentInfo.stopsBackground)                                              |
 
 ## All chats (search)
 
@@ -104,6 +105,7 @@ The demo host also has Antigravity not installed, slash commands, and All-chats 
 | `settings-agent` [`data-agent`], `setup-hint`                         | a harness and why it is not set up              |
 | `settings-notifications`, `notifications-note`                        | notifications switch and why                    |
 | `theme-system`, `theme-dark`, `theme-light`                           | theme segments                                  |
+| `density-compact`, `density-comfortable`                              | density segments (on a computer only)           |
 | `settings-font-smaller`, `settings-font-size`, `settings-font-larger` | terminal text size                              |
 | `settings-unpair`, `unpair-dialog`, `unpair-dialog-confirm`           | unpair                                          |
 | `settings-exit-demo`                                                  | exit demo (demo mode only)                      |
