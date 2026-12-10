@@ -334,18 +334,28 @@ function remember(s: SessionInfo): void {
   rememberCreated({ ...s, createdAt: Date.now() });
 }
 
-/** Choosing Terminal opens one right away, in the new chat's folder. */
-export async function openTerminal(cwd = draft.peek().cwd): Promise<void> {
+/**
+ * Choosing Terminal opens one right away, in the new chat's folder. From the keyboard in
+ * a chat: in that chat's folder and computer (`machine`), shown where `show` puts it,
+ * and the new chat keeps its own choices (`pick` false).
+ */
+export async function openTerminal(
+  cwd = draft.peek().cwd,
+  {
+    machine = draftMachine.peek(),
+    show = openChat,
+    pick = true,
+  }: { machine?: string | null; show?: (id: string) => void; pick?: boolean } = {},
+): Promise<void> {
   haptic('medium');
   try {
-    const machine = draftMachine.peek();
     const s = await client.rpc({
       t: 'session.create',
       params: { kind: 'terminal', cwd, ...termSize(), ...(machine === null ? {} : { machine }) },
     });
-    pickFolder(cwd, 'terminal', machine);
+    if (pick) pickFolder(cwd, 'terminal', machine);
     remember(s);
-    openChat(s.id);
+    show(s.id);
   } catch (e) {
     toast(e instanceof Error ? e.message : 'Could not open a terminal', 'warn');
   }
@@ -355,7 +365,7 @@ export async function openTerminal(cwd = draft.peek().cwd): Promise<void> {
  * A browser, blank (it asks for an address) or at `url`. Always on this
  * computer: its local servers are the ones the preview proxy reaches.
  */
-export async function openBrowser(url?: string): Promise<void> {
+export async function openBrowser(url?: string, show: (id: string) => void = openChat): Promise<void> {
   haptic('medium');
   try {
     const s = await client.rpc({
@@ -363,7 +373,7 @@ export async function openBrowser(url?: string): Promise<void> {
       params: { kind: 'browser', ...(url === undefined ? {} : { url }) },
     });
     remember(s);
-    openChat(s.id);
+    show(s.id);
   } catch (e) {
     toast(e instanceof Error ? e.message : 'Could not open a browser', 'warn');
   }

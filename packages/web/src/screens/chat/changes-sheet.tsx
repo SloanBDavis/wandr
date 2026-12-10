@@ -17,8 +17,10 @@ import type {
   TurnChanges,
 } from '@wandr/protocol';
 import { client } from '../../lib/client';
+import { openBesideChat } from '../../lib/nav';
 import { sessions } from '../../lib/state';
 import { haptic } from '../../lib/util';
+import { wide } from '../../ui/drawer';
 import { GlassButton } from '../../ui/glass';
 import { Icon, Spinner } from '../../ui/icons';
 import { openMenu, openSheet, toast } from '../../ui/overlay';
@@ -574,16 +576,20 @@ function BranchActions({
 
 type View = 'turn' | 'worktree';
 
-function Changes({
+/** The changes and what to do with them: in a sheet, or in a tile of their own (screens/tool-pane.tsx). */
+export function Changes({
   sessionId,
   turn,
   initial,
   close,
+  onTile,
 }: {
   sessionId: string;
   turn?: TurnChanges;
   initial: View;
   close: () => void;
+  /** In a sheet on a wide screen: moves them to a tile beside the chat. */
+  onTile?: () => void;
 }): JSX.Element {
   const [view, setView] = useState<View>(initial);
   const [diff, setDiff] = useState<GitDiff | null>(null);
@@ -625,7 +631,17 @@ function Changes({
   return (
     <>
       <div class="sheet-head">
-        <span class="glass-btn ghost" aria-hidden="true" />
+        {onTile ? (
+          <GlassButton
+            icon="split"
+            label="Open beside the chat"
+            iconSize={18}
+            onClick={onTile}
+            testid="changes-to-tile"
+          />
+        ) : (
+          <span class="glass-btn ghost" aria-hidden="true" />
+        )}
         <h2>Changes</h2>
         <GlassButton icon="close" label="Close" iconSize={18} onClick={close} testid="changes-close" />
       </div>
@@ -727,7 +743,20 @@ function Changes({
 export function openChangesSheet(sessionId: string, turn?: TurnChanges): void {
   openSheet(
     (close) => (
-      <Changes sessionId={sessionId} turn={turn} initial={turn ? 'turn' : 'worktree'} close={close} />
+      <Changes
+        sessionId={sessionId}
+        turn={turn}
+        initial={turn ? 'turn' : 'worktree'}
+        close={close}
+        onTile={
+          wide.peek()
+            ? () => {
+                close();
+                openBesideChat({ name: 'changes', id: sessionId });
+              }
+            : undefined
+        }
+      />
     ),
     {
       testid: 'changes-sheet',

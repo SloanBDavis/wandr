@@ -25,7 +25,8 @@ declare global {
   interface Window {
     nativeSent: Sent[];
     wandrBrowserEvent?: (event: unknown) => void;
-    wandrCommand?: (name: string) => boolean;
+    // The Mac app's menu (shortcuts.tsx); `key`: run for its key equivalent (desktop.spec.ts).
+    wandrCommand?: (name: string, how?: { key?: boolean }) => boolean;
   }
 }
 

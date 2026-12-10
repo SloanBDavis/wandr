@@ -204,3 +204,15 @@ The demo host also has Antigravity not installed, slash commands, and All-chats 
 | `term-keybar`                                                                                                                                          | accessory key bar (hidden on a computer unless asked for)                                     |
 | `menu-term-keys`                                                                                                                                       | title's menu: show or hide the key bar                                                        |
 | `key-esc`, `key-tab`, `key-ctrl`, `key-alt` [`aria-pressed`], `key-left`, `key-up`, `key-down`, `key-right`, `key-paste`, `key-ctrl-c`, `key-keyboard` | keys                                                                                          |
+
+## Desktop: palette, tiles, right-click
+
+| id                                                                                                                        | element                                                              |
+| ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `command-palette`, `command-palette-input`, `command-palette-list`, `command-palette-empty`                               | ⌘K: the palette, its field, its list, nothing matches                |
+| `command-palette-item` [`data-id`: `chat:<id>`, `command:<name>`, `picker:<testid>`, `history:<resumeId>`; `data-active`] | an entry (the highlighted one runs on ⏎)                             |
+| `changes-pane`, `document-pane` [`data-session-id`]                                                                       | a chat's Changes or a document in a tile of its own                  |
+| `changes-to-tile`, `document-to-tile`                                                                                     | in the sheet on a wide screen: open it beside the chat instead       |
+| `document-pane-close`                                                                                                     | close a document's tile (a Changes tile closes with `changes-close`) |
+| `context-menu`, `menu-copy-code`, `menu-copy-message`                                                                     | right-click menu: a code block's, a message's                        |
+| `menu-split-right`, `menu-split-down`, `menu-changes`, `menu-close-tile`                                                  | right-click on a tile's header                                       |

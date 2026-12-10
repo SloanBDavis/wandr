@@ -98,27 +98,31 @@ The Mac app is not sandboxed: it reads `~/.wandr` and can launch
   model and thinking level (one chip, "Opus · High", when the model has
   levels), permission mode and folder; the first message creates the chat. Type
   `/` for the agent's slash commands. The photo button sends pictures.
-- **Mac**: the same sidebar, and a workspace of tiles. Drag a chat from the
-  sidebar onto the left, right, top or bottom edge of a tile to split it, or
-  onto its middle to replace it. Drag a tile's title bar to move it. Drag the
-  lines between tiles to resize. The layout is saved per window.
+- **Mac**: the same sidebar, and tiles. Drag a chat from the sidebar onto the
+  left, right, top or bottom edge of a tile to split it, or onto its middle to
+  replace it; ⌘-click a chat to open it beside, ⌥-click to open it in the
+  focused tile. A chat's Changes and its documents can have a tile of their
+  own. Drag the lines between tiles to resize. The layout is kept for next time.
 
   | Shortcut | Action |
   | -------- | ------ |
   | ⌘N | New chat |
+  | ⌃\` / ⇧⌘B | New terminal / new browser |
   | ⌘D / ⇧⌘D | New chat / side chat beside this one |
+  | ⌘\\ / ⌥⌘\\ | New chat to the right / below |
   | ⌥⌘→ / ⌥⌘← | Next / previous tile |
   | ⌥⌘W | Close tile |
-  | ⌘K | Search all chats |
-  | ⌥↓ / ⌥↑ | Next / previous chat |
+  | ⌘K | Go to a chat or command (the chat's Changes, model, agent…) |
+  | ⌥⌘↓ / ⌥⌘↑ (or ⌃⇥ / ⌃⇧⇥) | Next / previous chat |
   | ⌘B | Show or hide the chats |
-  | ⇧⌘R / ⇧⌘A / ⌘⌫ | Rename / archive / delete the chat |
+  | ⇧⌘R / ⇧⌘A / ⇧⌘⌫ | Rename / archive / delete the chat |
   | ⌘L | Go to the message box |
   | ⌘O | Attach photos or files |
   | ⌘. | Stop the agent |
   | ⇧⌘C | Copy the last response |
   | ⇧⌘P | Pair a phone |
   | ⌘R | Reload |
+  | ⌘= / ⌘- / ⌘0 | Zoom in / out / actual size |
   | ⌘/ | Every shortcut |
   | ↩ | Send |
 

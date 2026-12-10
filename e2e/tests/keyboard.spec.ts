@@ -55,10 +55,7 @@ test('chats from the keyboard: the list, switching, renaming, archiving and dele
   await waitTurn(phone, 1);
   const second = await currentId(phone);
 
-  // ⌘K: the search field; ↓ into the list, ↓ to the next row, ⏎ opens it.
-  await phone.page.keyboard.press(`${m}+k`);
-  expect(await focusedTestId(phone)).toBe('search-input');
-  await phone.page.keyboard.press('Escape');
+  // The search field; ↓ into the list, ↓ to the next row, ⏎ opens it.
   await phone.testId('search-input').focus();
   await phone.page.keyboard.press('ArrowDown');
   expect(await phone.page.evaluate(() => document.activeElement?.getAttribute('data-session-id'))).toBe(
@@ -71,11 +68,20 @@ test('chats from the keyboard: the list, switching, renaming, archiving and dele
   await phone.page.keyboard.press('Enter');
   await expect(phone.testId('screen-chat')).toHaveAttribute('data-session-id', first);
 
-  // ⌥↑ ⌥↓: the chat above and below; ⌘1: the first in the list.
-  await phone.page.keyboard.press('Alt+ArrowUp');
+  // ⌥⌘↑ ⌥⌘↓ (and ⌃⇧tab ⌃tab): the chat above and below; ⌘1: the first in the list.
+  await phone.page.keyboard.press(`Alt+${m}+ArrowUp`);
   await expect(phone.testId('screen-chat')).toHaveAttribute('data-session-id', second);
-  await phone.page.keyboard.press('Alt+ArrowDown');
+  await phone.page.keyboard.press(`Alt+${m}+ArrowDown`);
   await expect(phone.testId('screen-chat')).toHaveAttribute('data-session-id', first);
+  await phone.page.keyboard.press('Control+Shift+Tab');
+  await expect(phone.testId('screen-chat')).toHaveAttribute('data-session-id', second);
+  await phone.page.keyboard.press('Control+Tab');
+  await expect(phone.testId('screen-chat')).toHaveAttribute('data-session-id', first);
+  // ⌥↑ alone, typing: the message box's own (by paragraph), not another chat.
+  await phone.testId('composer-input').focus();
+  await phone.page.keyboard.press('Alt+ArrowUp');
+  await expect(phone.testId('screen-chat')).toHaveAttribute('data-session-id', first);
+  await phone.page.keyboard.press('Escape');
   await phone.page.keyboard.press(`${m}+1`);
   await expect(phone.testId('screen-chat')).toHaveAttribute('data-session-id', second);
 
@@ -96,10 +102,17 @@ test('chats from the keyboard: the list, switching, renaming, archiving and dele
     'hello first',
   );
 
-  // ⌘⌫ asks first, with Cancel focused: Return keeps the chat.
-  await phone.testId('composer-input').focus();
+  // ⇧⌘⌫ asks first, with Cancel focused: Return keeps the chat. Typing, neither ⌘⌫ (a
+  // line of the text) nor ⇧⌘⌫ touches the chat.
+  await phone.testId('composer-input').fill('two words');
+  await phone.page.keyboard.press(`${m}+Backspace`);
+  await phone.page.keyboard.press(`${m}+Shift+Backspace`);
+  await expect(phone.testId('delete-dialog')).toHaveCount(0);
+  await phone.testId('composer-input').fill('');
   await phone.page.keyboard.press('Escape');
   await phone.page.keyboard.press(`${m}+Backspace`);
+  await expect(phone.testId('delete-dialog')).toHaveCount(0);
+  await phone.page.keyboard.press(`${m}+Shift+Backspace`);
   await expect(phone.testId('delete-dialog')).toBeVisible();
   await phone.page.keyboard.press('Enter');
   await expect(phone.testId('delete-dialog')).toBeHidden();

@@ -1,15 +1,43 @@
 import type { JSX } from 'preact';
 import { useEffect } from 'preact/hooks';
 import type { SessionInfo } from '@wandr/protocol';
+import '../styles/tiles.css';
 import { archiveSession, copyLastResponse, deleteSession, renameSession } from '../lib/actions';
 import { focusedBrowser } from '../lib/browser-controls';
-import { ALT, MOD, SHIFT, composing, isTyping, keyOf, plain, withMod } from '../lib/keys';
-import { MAX_PANES, closePane, focusPane, focused, openBeside, openNew, panes, route } from '../lib/nav';
+import { openBrowser, openTerminal } from '../lib/harness';
+import {
+  ALT,
+  CTRL,
+  MOD,
+  SHIFT,
+  combo,
+  composing,
+  isMac,
+  isTextField,
+  isTyping,
+  keyOf,
+  plain,
+  withMod,
+} from '../lib/keys';
+import {
+  MAX_PANES,
+  closePane,
+  focusPane,
+  focused,
+  openBeside,
+  openBesideChat,
+  openChat,
+  openNew,
+  openSplit,
+  panes,
+  route,
+} from '../lib/nav';
 import { canSideChat, startSideChat } from '../lib/side';
 import { sessions } from '../lib/state';
-import { closeDrawer, openDrawer, toggleSidebar, wide } from '../ui/drawer';
+import { closeDrawer, openDrawer, sidebarHidden, toggleSidebar, wide } from '../ui/drawer';
 import { GlassButton } from '../ui/glass';
-import { openSheet, overlayOpen } from '../ui/overlay';
+import type { IconName } from '../ui/icons';
+import { openMenu, openSheet, overlayOpen, type MenuItem } from '../ui/overlay';
 import { openComputer } from './sidebar';
 
 /**
@@ -85,20 +113,44 @@ function stepChat(by: 1 | -1): void {
   openListed(ids[at < 0 ? (by > 0 ? 0 : ids.length - 1) : (at + by + ids.length) % ids.length]);
 }
 
+/** The focused tile's terminal, ready to type in (xterm takes keys through its hidden field). */
+function focusTerminal(): boolean {
+  const el = paneRoot().querySelector<HTMLTextAreaElement>('.xterm-helper-textarea');
+  el?.focus();
+  return el !== null;
+}
+
 function focusComposer(): void {
   closeDrawer();
-  // A browser's "message box" is its address.
+  // A browser's "message box" is its address; a terminal's, the terminal.
   const browser = focusedBrowser();
   if (browser) return browser.focusAddress();
+  if (focusTerminal()) return;
   const el = paneRoot().querySelector<HTMLTextAreaElement>('[data-testid="composer-input"]');
   el?.focus();
 }
 
-function focusSearch(): void {
+/**
+ * The chats' search field, with `text` typed in it when given. The sidebar is shown
+ * first when it is put away (⌘B) or is a closed drawer: hidden, its field cannot take focus.
+ */
+export function focusSearch(text?: string): void {
+  const shown = wide.peek() && !sidebarHidden.peek();
   if (!wide.peek()) openDrawer();
-  const el = document.querySelector<HTMLInputElement>('[data-testid="search-input"]');
-  el?.focus();
-  el?.select();
+  else if (!shown) toggleSidebar();
+  const go = (): void => {
+    const el = document.querySelector<HTMLInputElement>('[data-testid="search-input"]');
+    if (!el) return;
+    el.focus();
+    if (text !== undefined) {
+      el.value = text;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    el.select();
+  };
+  // Shown on the next render: no longer inert by the next frame.
+  if (shown) go();
+  else requestAnimationFrame(go);
 }
 
 function stepTile(by: 1 | -1): void {
@@ -106,16 +158,46 @@ function stepTile(by: 1 | -1): void {
   if (list.length < 2) return;
   const next = list[(focused.peek() + by + list.length) % list.length];
   if (next) focusPane(next.k);
-  // The new tile's message box, ready to type (a browser's page: to scroll and read).
+  // The new tile's message box, ready to type (a terminal: the terminal; a browser's
+  // page: to scroll and read; anything else: its first control).
   requestAnimationFrame(() => {
     const browser = focusedBrowser();
-    if (browser) browser.focusPage();
-    else focusComposer();
+    if (browser) return browser.focusPage();
+    if (focusTerminal()) return;
+    const root = paneRoot();
+    if (root.querySelector('[data-testid="composer-input"]')) return focusComposer();
+    if (root instanceof HTMLElement && !root.contains(document.activeElement))
+      root
+        .querySelector<HTMLElement>('button, [href], input, textarea, [tabindex]:not([tabindex="-1"])')
+        ?.focus();
   });
 }
 
+/**
+ * Where a terminal or browser opened from the keyboard goes: beside the focused tile on a
+ * wide screen (room allowing), else in its place; a new-chat tile becomes it.
+ */
+function placeTool(id: string): void {
+  const p = panes.peek()[focused.peek()];
+  if (wide.peek() && p && p.r.name !== 'new' && panes.peek().length < MAX_PANES)
+    openBeside({ name: 'session', id });
+  else openChat(id);
+}
+
 /** The bar's pickers, in their order: agent, model, thinking level, permissions, folder. */
-const PICKERS = ['composer-harness', 'composer-model', 'composer-effort', 'composer-mode', 'composer-folder'];
+export const PICKERS = [
+  'composer-harness',
+  'composer-model',
+  'composer-effort',
+  'composer-mode',
+  'composer-folder',
+];
+
+/** A chat's Changes: in a tile beside it on a wide screen, else in a sheet. */
+export function openChanges(sessionId: string): void {
+  if (wide.peek()) openBesideChat({ name: 'changes', id: sessionId });
+  else void import('./chat/changes-sheet').then((m) => m.openChangesSheet(sessionId));
+}
 
 export const COMMANDS = {
   newChat: (): void => {
@@ -123,10 +205,22 @@ export const COMMANDS = {
     closeDrawer();
     requestAnimationFrame(focusComposer);
   },
-  search: focusSearch,
+  palette: (): void => {
+    void import('./command-palette').then((m) => m.openPalette());
+  },
+  search: (): void => focusSearch(),
   shortcuts: (): void => openShortcuts(),
   toggleSidebar,
   thisComputer: (): void => openComputer(),
+  newTerminal: (): void => {
+    const s = currentSession();
+    // In the focused chat's folder, on its computer; else where a new chat would start.
+    if (s?.cwd) void openTerminal(s.cwd, { machine: s.machine?.id ?? null, show: placeTool, pick: false });
+    else void openTerminal(undefined, { show: placeTool });
+  },
+  newBrowser: (): void => {
+    void openBrowser(undefined, placeTool);
+  },
   previousChat: (): void => stepChat(-1),
   nextChat: (): void => stepChat(1),
   rename: (): void => {
@@ -145,6 +239,10 @@ export const COMMANDS = {
     const s = currentSession();
     if (s) void copyLastResponse(s.id);
   },
+  changes: (): void => {
+    const s = currentSession();
+    if (s?.kind === 'agent') openChanges(s.id);
+  },
   focusComposer,
   stop: (): void => {
     press('composer-stop');
@@ -154,6 +252,12 @@ export const COMMANDS = {
   },
   newChatBeside: (): void => {
     if (wide.peek() && panes.peek().length < MAX_PANES) openBeside({ name: 'new' });
+  },
+  splitRight: (): void => {
+    if (wide.peek()) openSplit('right');
+  },
+  splitDown: (): void => {
+    if (wide.peek()) openSplit('bottom');
   },
   sideChat: (): void => {
     const s = currentSession();
@@ -187,9 +291,22 @@ export type Command = keyof typeof COMMANDS;
 
 const isCommand = (name: string): name is Command => Object.hasOwn(COMMANDS, name);
 
-/** Runs a command by name (the Mac app's menu calls this): false when it had nothing to do it to. */
-export function runCommand(name: string): boolean {
+/** Commands whose key is text in a text field (⌘⌫ deletes a line there): not run by it while typing. */
+const notWhileTyping = (name: Command): boolean =>
+  SHORTCUTS.some((s) => s.command === name && s.match !== undefined && s.whileTyping !== true);
+
+/**
+ * Runs a command by name (the Mac app's menu calls this): false when it had nothing to do
+ * it to. `key`: the menu ran it for its key, not a click (the app tells the two apart).
+ */
+export function runCommand(name: string, how: { key?: boolean } = {}): boolean {
   if (!isCommand(name)) return false;
+  // A sheet, menu or dialog has the keyboard and the screen: what is behind it waits (no
+  // second sheet over it, no tile changed under it). Taken, all the same: the menu's Reload
+  // does not reload the whole app from under it either.
+  if (overlayOpen()) return true;
+  // The menu takes its keys before the page does: one that is text in a field stays text there.
+  if (how.key === true && notWhileTyping(name) && isTextField(document.activeElement)) return false;
   const r: unknown = COMMANDS[name]();
   return r !== false;
 }
@@ -197,7 +314,7 @@ export function runCommand(name: string): boolean {
 declare global {
   interface Window {
     /** For the Mac app's menu (Mac/WebShell.swift). */
-    wandrCommand?: (name: string) => boolean;
+    wandrCommand?: (name: string, how?: { key?: boolean }) => boolean;
   }
 }
 
@@ -235,6 +352,10 @@ function answerByNumber(n: number): boolean {
 
 const key = (e: KeyboardEvent, k: string): boolean => keyOf(e).toLowerCase() === k;
 
+/** ⌃tab (⌃⇧tab when `back`), as on a Mac as elsewhere. */
+const ctrlTab = (e: KeyboardEvent, back: boolean): boolean =>
+  e.ctrlKey && !e.metaKey && !e.altKey && e.shiftKey === back && e.key === 'Tab';
+
 export const SHORTCUTS: Shortcut[] = [
   {
     group: 'General',
@@ -247,9 +368,26 @@ export const SHORTCUTS: Shortcut[] = [
   {
     group: 'General',
     keys: [MOD, 'K'],
-    label: 'Search all chats',
-    command: 'search',
+    label: 'Go to a chat or command',
+    command: 'palette',
     match: (e) => withMod(e) && key(e, 'k'),
+    whileTyping: true,
+  },
+  {
+    group: 'General',
+    keys: [CTRL, '`'],
+    label: 'New terminal',
+    command: 'newTerminal',
+    // The Control key on a Mac too: ⌘` moves between the app's windows.
+    match: (e) => e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.code === 'Backquote',
+    whileTyping: true,
+  },
+  {
+    group: 'General',
+    keys: [MOD, SHIFT, 'B'],
+    label: 'New browser',
+    command: 'newBrowser',
+    match: (e) => withMod(e, { shift: true }) && key(e, 'b'),
     whileTyping: true,
   },
   {
@@ -277,20 +415,21 @@ export const SHORTCUTS: Shortcut[] = [
     whileTyping: true,
   },
 
+  // ⌥⌘, not ⌥ alone: ⌥↑ ⌥↓ move by paragraph in the message box.
   {
     group: 'Chats',
-    keys: [ALT, '↑'],
-    label: 'Previous chat',
+    keys: [ALT, MOD, '↑'],
+    label: `Previous chat (or ${combo(CTRL, SHIFT, 'tab')})`,
     command: 'previousChat',
-    match: (e) => e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.key === 'ArrowUp',
+    match: (e) => (withMod(e, { alt: true }) && e.key === 'ArrowUp') || ctrlTab(e, true),
     whileTyping: true,
   },
   {
     group: 'Chats',
-    keys: [ALT, '↓'],
-    label: 'Next chat',
+    keys: [ALT, MOD, '↓'],
+    label: `Next chat (or ${combo(CTRL, 'tab')})`,
     command: 'nextChat',
-    match: (e) => e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.key === 'ArrowDown',
+    match: (e) => (withMod(e, { alt: true }) && e.key === 'ArrowDown') || ctrlTab(e, false),
     whileTyping: true,
   },
   { group: 'Chats', keys: [MOD, '1–9'], label: 'Chat 1 to 9 in the list' },
@@ -310,12 +449,14 @@ export const SHORTCUTS: Shortcut[] = [
     match: (e) => withMod(e, { shift: true }) && key(e, 'a'),
     whileTyping: true,
   },
+  // ⇧⌘⌫, not ⌘⌫: that deletes to the start of the line in a text field (the Mac app's
+  // menu sees a key before the page does). Not while typing either way.
   {
     group: 'Chats',
-    keys: [MOD, '⌫'],
+    keys: [MOD, SHIFT, '⌫'],
     label: 'Delete the chat',
     command: 'delete',
-    match: (e) => withMod(e) && e.key === 'Backspace',
+    match: (e) => withMod(e, { shift: true }) && e.key === 'Backspace',
   },
   {
     group: 'Chats',
@@ -325,6 +466,7 @@ export const SHORTCUTS: Shortcut[] = [
     match: (e) => withMod(e, { shift: true }) && key(e, 'c'),
     whileTyping: true,
   },
+  { group: 'Chats', keys: [MOD, 'K'], label: "The chat's Changes, its model, its agent…" },
 
   {
     group: 'In a chat',
@@ -393,6 +535,22 @@ export const SHORTCUTS: Shortcut[] = [
   },
   {
     group: 'Tiles',
+    keys: [MOD, '\\'],
+    label: 'New chat to the right',
+    command: 'splitRight',
+    match: (e) => withMod(e) && (e.code === 'Backslash' || e.key === '\\'),
+    whileTyping: true,
+  },
+  {
+    group: 'Tiles',
+    keys: [ALT, MOD, '\\'],
+    label: 'New chat below',
+    command: 'splitDown',
+    match: (e) => withMod(e, { alt: true }) && e.code === 'Backslash',
+    whileTyping: true,
+  },
+  {
+    group: 'Tiles',
     keys: [MOD, SHIFT, 'D'],
     label: 'Side chat beside this one (or /btw)',
     command: 'sideChat',
@@ -434,12 +592,85 @@ export const SHORTCUTS: Shortcut[] = [
   { group: 'Lists and menus', keys: ['↑', '↓'], label: 'Move between chats, items and options' },
   { group: 'Lists and menus', keys: ['⏎'], label: 'Open or choose' },
   { group: 'Lists and menus', keys: [MOD, '⏎'], label: 'Open a chat beside this one' },
+  { group: 'Lists and menus', keys: [ALT, 'click'], label: 'Open a chat in this tile, the others kept' },
   { group: 'Lists and menus', keys: [SHIFT, 'F10'], label: "A chat's actions (or the menu key)" },
   { group: 'Lists and menus', keys: ['tab'], label: 'Next control (⇧tab: previous)' },
   { group: 'Lists and menus', keys: ['esc'], label: 'Close' },
 ];
 
+// ------------------------------------------------------------ right-click
+
+const commandItem = (c: Command, label: string, icon: IconName, testid: string): MenuItem => ({
+  label,
+  icon,
+  testid,
+  onSelect: () => void COMMANDS[c](),
+});
+
+/** What the focused tile's own menu offers: more tiles, its chat's Changes, closing it. */
+function tileItems(): MenuItem[] {
+  const n = panes.peek().length;
+  const items: MenuItem[] = [];
+  if (n < MAX_PANES)
+    items.push(
+      commandItem('splitRight', 'New chat to the right', 'split', 'menu-split-right'),
+      commandItem('splitDown', 'New chat below', 'split', 'menu-split-down'),
+    );
+  if (currentSession()?.kind === 'agent')
+    items.push(commandItem('changes', 'Changes', 'diff', 'menu-changes'));
+  if (n > 1) items.push(commandItem('closeTile', 'Close this tile', 'close', 'menu-close-tile'));
+  return items;
+}
+
+/**
+ * Right-click (with a pointer): a code block copies its code, a message its text, a tile's
+ * header has the tile's menu. Anywhere else, and over text chosen to copy, a field or a
+ * link, the system's own menu.
+ */
+function onContextMenu(e: MouseEvent): void {
+  const t = e.target;
+  if (e.defaultPrevented || overlayOpen() || !(t instanceof Element)) return;
+  if (document.getSelection()?.isCollapsed === false) return;
+  if (t.closest('input, textarea, select, [contenteditable], .xterm, a[href]')) return;
+  const at = { x: e.clientX, y: e.clientY };
+  const show = (anchor: Element, items: MenuItem[]): void => {
+    if (items.length === 0) return;
+    e.preventDefault();
+    openMenu(anchor, [{ items }], { testid: 'context-menu', at });
+  };
+  const code = t.closest('.code-block');
+  const copyCode = code?.querySelector<HTMLElement>('[data-copy]');
+  if (code && copyCode)
+    return show(code, [
+      { label: 'Copy code', icon: 'copy', onSelect: () => copyCode.click(), testid: 'menu-copy-code' },
+    ]);
+  const msg = t.closest('[data-testid="chat-item-text"]');
+  const copyMsg = msg?.querySelector<HTMLElement>('[data-testid="msg-copy"]');
+  if (msg && copyMsg)
+    return show(msg, [
+      { label: 'Copy message', icon: 'copy', onSelect: () => copyMsg.click(), testid: 'menu-copy-message' },
+    ]);
+  // The press before it focused the tile (app.tsx): the tile's commands act on it.
+  const head = t.closest('.pane .topbar, .pane .browser-bar, .pane .tool-pane-head');
+  if (head && wide.peek()) show(head, tileItems());
+}
+
 // ------------------------------------------------------------ handler
+
+/**
+ * A terminal takes the keys its programs use, and keeps them from the page (Ctrl+L, Ctrl+R…).
+ * The app's keys that no program there needs reach the app first: any with ⌘ on a Mac, and
+ * elsewhere those with Ctrl and Alt together (between tiles, a new one, closing it).
+ */
+function onTerminalKey(e: KeyboardEvent): void {
+  if (!(e.target instanceof Element) || !e.target.closest('.xterm') || composing(e) || overlayOpen()) return;
+  if (isMac ? !e.metaKey : !(e.ctrlKey && e.altKey)) return;
+  const s = SHORTCUTS.find((x) => x.command !== undefined && x.whileTyping === true && x.match?.(e) === true);
+  if (!s?.command) return;
+  e.preventDefault();
+  e.stopPropagation();
+  COMMANDS[s.command]();
+}
 
 function onKey(e: KeyboardEvent): void {
   if (e.defaultPrevented || composing(e)) return;
@@ -484,9 +715,13 @@ function onKey(e: KeyboardEvent): void {
 export function useShortcuts(): void {
   useEffect(() => {
     addEventListener('keydown', onKey);
+    addEventListener('keydown', onTerminalKey, true);
+    addEventListener('contextmenu', onContextMenu);
     window.wandrCommand = runCommand;
     return () => {
       removeEventListener('keydown', onKey);
+      removeEventListener('keydown', onTerminalKey, true);
+      removeEventListener('contextmenu', onContextMenu);
       delete window.wandrCommand;
     };
   }, []);

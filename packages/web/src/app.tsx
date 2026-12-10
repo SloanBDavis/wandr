@@ -28,6 +28,7 @@ import { OverlayHost } from './ui/overlay';
 
 export const TerminalScreen = lazy(() => import('./screens/terminal'), LoadingScreen);
 const BrowserScreen = lazy(() => import('./screens/browser'), LoadingScreen);
+const ToolPane = lazy(() => import('./screens/tool-pane'), LoadingScreen);
 
 function PaneBody({ p, top }: { p: Pane; top: boolean }): JSX.Element {
   const r = p.r;
@@ -37,6 +38,8 @@ function PaneBody({ p, top }: { p: Pane; top: boolean }): JSX.Element {
   useEffect(() => {
     if (gone) closePane(p.k);
   }, [gone, p.k]);
+  // A chat's Changes or document, in a tile of its own.
+  if (r.name === 'changes' || r.name === 'doc') return <ToolPane k={p.k} r={r} />;
   if (r.name === 'session' && !s) return <LoadingScreen />;
   if (s?.kind === 'terminal') return <TerminalScreen sessionId={s.id} top={top} />;
   // Its own panel per browser: what one shows (its view, its trail) is not the next one's.

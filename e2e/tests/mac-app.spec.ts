@@ -88,11 +88,12 @@ test('the window: sidebar and chat side by side, below an empty strip for the wi
   expect(firstWord.length).toBeGreaterThan(0);
   expect(copied).toContain(firstWord);
 
-  // Cmd/Ctrl+K from the composer goes to the search of all chats.
+  // Cmd/Ctrl+K from the composer: the palette, its field ready to type; Escape puts it away.
   await phone.testId('composer-input').click();
   await phone.page.keyboard.press('ControlOrMeta+k');
-  await expect(phone.testId('search-input')).toBeFocused();
+  await expect(phone.testId('command-palette-input')).toBeFocused();
   await phone.page.keyboard.press('Escape');
+  await expect(phone.testId('command-palette')).toHaveCount(0);
 });
 
 test('the sidebar resizes by its edge, the computer opens as a dialog, the context ring names its tokens', async ({

@@ -78,7 +78,7 @@ function focusables(root: HTMLElement): HTMLElement[] {
  * control), keeps Tab inside, closes on Escape when it is the top layer, and gives
  * focus back to what had it when it closes.
  */
-function useLayerFocus(
+export function useLayerFocus(
   ref: { current: HTMLElement | null },
   close: () => void,
   initial?: (el: HTMLElement) => HTMLElement | null | undefined,
@@ -128,7 +128,11 @@ function useLayerFocus(
       cancelAnimationFrame(frame);
       removeEventListener('keydown', onKey, true);
       focusStack.splice(focusStack.indexOf(el), 1);
-      if (opener?.isConnected && !focusStack.some((x) => x.contains(document.activeElement)))
+      // Back to what had focus, unless something else took it meanwhile (a command run from
+      // the layer that focused a field of its own, while the layer faded out).
+      const active = document.activeElement;
+      const lost = active === null || active === document.body || el.contains(active);
+      if (opener?.isConnected && lost && !focusStack.some((x) => x.contains(active)))
         opener.focus({ preventScroll: true });
     };
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- once per layer
@@ -213,6 +217,11 @@ function Sheet({
 
   const onPointerDown = (e: PointerEvent): void => {
     if (e.button !== 0) return;
+    // A mouse selects text by dragging, and a dialog in the middle of a wide window has no
+    // edge to pull it down to (its grabber is hidden there): only a sheet by touch or pen.
+    if (e.pointerType === 'mouse') return;
+    const grabber = sheetRef.current?.querySelector<HTMLElement>('.sheet-grabber');
+    if (!grabber || grabber.offsetParent === null) return;
     const target = e.target;
     if (!(target instanceof Element) || target.closest('input, textarea, select, [data-nodrag]')) return;
     const scroller = target.closest<HTMLElement>('.sheet-scroll');
@@ -323,23 +332,39 @@ export interface MenuSection {
 /** The items of a menu that take focus. */
 const MENU_ITEMS = ':is([role="menuitem"], [role="menuitemcheckbox"]):not(:disabled)';
 
-/** Opens a glass context menu anchored to an element. */
-export function openMenu(anchor: Element, sections: MenuSection[], opts: { testid?: string } = {}): void {
+/**
+ * Opens a glass context menu anchored to an element, or at a point of the window (`at`:
+ * where it was right-clicked) while that element is there.
+ */
+export function openMenu(
+  anchor: Element,
+  sections: MenuSection[],
+  opts: { testid?: string; at?: { x: number; y: number } } = {},
+): void {
   if (!sections.some((x) => x.items.length)) return;
   haptic('light');
   addLayer((close, closing) => (
-    <Menu anchor={anchor} sections={sections} close={close} closing={closing} testid={opts.testid} />
+    <Menu
+      anchor={anchor}
+      at={opts.at}
+      sections={sections}
+      close={close}
+      closing={closing}
+      testid={opts.testid}
+    />
   ));
 }
 
 function Menu({
   anchor,
+  at: atPoint,
   sections,
   close,
   closing,
   testid,
 }: {
   anchor: Element;
+  at?: { x: number; y: number };
   sections: MenuSection[];
   close: () => void;
   closing: boolean;
@@ -356,9 +381,10 @@ function Menu({
     const el = menuRef.current;
     if (!el) return undefined;
     const root = document.querySelector<HTMLElement>('.app');
-    let last = anchor.getBoundingClientRect();
+    const point = atPoint && new DOMRect(atPoint.x, atPoint.y, 0, 0);
+    let last = point ?? anchor.getBoundingClientRect();
     const place = (): void => {
-      if (anchor.isConnected) last = anchor.getBoundingClientRect();
+      if (anchor.isConnected && !point) last = anchor.getBoundingClientRect();
       const rect = last;
       const app = root?.getBoundingClientRect() ?? new DOMRect(0, 0, innerWidth, innerHeight);
       const vw = app.width;
@@ -383,7 +409,8 @@ function Menu({
         el.style.setProperty('--menu-max', `${room}px`);
         h = room;
       }
-      const alignRight = a.left + rect.width / 2 > vw / 2;
+      // At a point: to its right, unless there is no room there.
+      const alignRight = point ? a.left + w + margin > vw : a.left + rect.width / 2 > vw / 2;
       let x = alignRight ? a.right - w : a.left;
       x = Math.max(margin, Math.min(vw - w - margin, x));
       let y = openUp ? a.top - h - 8 : a.bottom + 8;
@@ -418,7 +445,7 @@ function Menu({
       vv?.removeEventListener('scroll', schedule);
       removeEventListener('resize', schedule);
     };
-  }, [anchor]);
+  }, [anchor, atPoint]);
 
   useLayerFocus(menuRef, close, (el) => {
     const items = [...el.querySelectorAll<HTMLElement>(MENU_ITEMS)];
@@ -657,11 +684,36 @@ export function toast(text: string, icon?: IconName, opts: { action?: ToastActio
   );
 }
 
+/**
+ * With tiles, a toast shows over the focused one (what it is about: a code block copied,
+ * a chat archived), not across the middle of the window, where it would cover another
+ * tile, and hide a browser of the Mac app, whose native view cannot be drawn over
+ * (screens/browser.tsx).
+ */
+function useOverFocusedTile(ref: { current: HTMLElement | null }, n: number | undefined): void {
+  useLayoutEffect(() => {
+    const el = ref.current;
+    const pane = document.querySelector<HTMLElement>('.panes.tiled > .pane.focused');
+    const box = el?.offsetParent?.getBoundingClientRect();
+    if (!el || !pane || !box) return;
+    const p = pane.getBoundingClientRect();
+    el.style.left = `${p.left + p.width / 2 - box.left}px`;
+    el.style.top = `${p.top - box.top + 8}px`;
+  }, [ref, n]);
+}
+
 function ToastHost(): JSX.Element | null {
   const t = toastMsg.value;
+  const ref = useRef<HTMLOutputElement>(null);
+  useOverFocusedTile(ref, t?.n);
   if (!t) return null;
   return (
-    <output class={`toast glass glass-regular ${t.action ? 'has-action' : ''}`} key={t.n} data-testid="toast">
+    <output
+      ref={ref}
+      class={`toast glass glass-regular ${t.action ? 'has-action' : ''}`}
+      key={t.n}
+      data-testid="toast"
+    >
       {t.icon && <Icon name={t.icon} size={17} stroke={2.2} />}
       {t.text}
       {t.action && (

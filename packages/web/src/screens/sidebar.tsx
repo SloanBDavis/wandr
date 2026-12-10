@@ -10,7 +10,7 @@ import { now } from '../lib/clock';
 import { awayLabel, awayNote, connectionOf, hostName } from '../lib/connection';
 import { moveInList } from '../lib/keys';
 import { paneLabel } from '../lib/mods';
-import { MAX_PANES, openBeside, openIds, openNew, panes, route, savedIds } from '../lib/nav';
+import { MAX_PANES, openBeside, openChat, openIds, openNew, panes, route, savedIds } from '../lib/nav';
 import { canPairPhone, pairPhone } from '../lib/shell';
 import { conn, host, isDemo, queueHeld, sessions, sessionsLoaded } from '../lib/state';
 import { basename, relTime } from '../lib/util';
@@ -275,8 +275,10 @@ function SessionRow({
         onKeyDown={(e) => rowKey(e, s)}
         onClick={(e) => {
           if (press.fired()) return;
-          // Cmd/Ctrl-click: beside the open chats, in a pane of its own.
+          // Cmd/Ctrl-click: beside the open chats, in a pane of its own. Option/Alt-click: in
+          // the focused tile, the other tiles kept as they are.
           if (wide.peek() && (e.metaKey || e.ctrlKey)) return openBeside({ name: 'session', id: s.id });
+          if (wide.peek() && e.altKey) return openChat(s.id);
           openSession(s.id, wide.peek());
           closeDrawer();
         }}

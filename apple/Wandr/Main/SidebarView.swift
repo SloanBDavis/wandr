@@ -143,15 +143,13 @@ struct SidebarView: View {
     onOpen()
   }
 
-  /// iPhone: a button. Mac: a row that opens on click and can be dragged onto
-  /// the workspace (a Button there takes the mouse-down, so no drag starts).
+  /// iPhone: a button. Mac: a row that opens on click.
   @ViewBuilder
   private func rowBody(_ s: SessionInfo, selected: Bool) -> some View {
     #if os(macOS)
       SessionRow(session: s, selected: selected)
         .contentShape(.rect)
         .onTapGesture { open(s) }
-        .workspaceDraggable(.session(s.id), title: s.title)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { open(s) }
     #else
@@ -327,22 +325,6 @@ struct HarnessGlyph: View {
         .frame(width: size, height: size)
         .accessibilityHidden(true)
     }
-  }
-}
-
-/// What a chat looks like while it is dragged onto the workspace.
-struct DragCard: View {
-  let title: String
-
-  var body: some View {
-    Label(title, systemImage: "rectangle.on.rectangle")
-      .font(.callout.weight(.medium))
-      .lineLimit(1)
-      .padding(.horizontal, 14)
-      .padding(.vertical, 9)
-      .background(Theme.card, in: .capsule)
-      .overlay(Capsule().strokeBorder(Theme.hairline))
-      .frame(maxWidth: 280)
   }
 }
 
@@ -563,27 +545,4 @@ struct SearchResultsView: View {
 
 extension Notification.Name {
   static let focusSearch = Notification.Name("pc.focusSearch")
-}
-
-/// What a drag from the sidebar or a tile's title bar carries.
-enum DragPayload {
-  case session(String)
-  case tile(String)
-
-  var string: String {
-    switch self {
-    case .session(let id): "wandr-session:\(id)"
-    case .tile(let id): "wandr-tile:\(id)"
-    }
-  }
-
-  init?(_ s: String) {
-    if s.hasPrefix("wandr-session:") {
-      self = .session(String(s.dropFirst("wandr-session:".count)))
-    } else if s.hasPrefix("wandr-tile:") {
-      self = .tile(String(s.dropFirst("wandr-tile:".count)))
-    } else {
-      return nil
-    }
-  }
 }
