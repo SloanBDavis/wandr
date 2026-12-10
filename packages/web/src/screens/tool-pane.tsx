@@ -5,7 +5,7 @@
  */
 import type { JSX } from 'preact';
 import type { Signal } from '@preact/signals';
-import { useEffect } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import type { ChatItem } from '@wandr/protocol';
 import { client } from '../lib/client';
 import { closePane, type Route } from '../lib/nav';
@@ -13,6 +13,7 @@ import { chatOf, sessionById, sessionsLoaded } from '../lib/state';
 import { GlassButton } from '../ui/glass';
 import { Spinner } from '../ui/icons';
 import { Changes } from './chat/changes-sheet';
+import { READABLE_DOCUMENT, fileName } from './chat/documents';
 import { Markdown } from './chat/md';
 
 /** The newest version of the document at `path` in a chat, as a signal to follow. */
@@ -42,7 +43,27 @@ function DocumentPane({
   useEffect(() => client.subscribe(sessionId), [sessionId]);
   const t = documentItem(sessionId, path)?.value;
   const d = t?.kind === 'tool' && t.detail?.type === 'document' ? t.detail : undefined;
-  const name = path.slice(path.lastIndexOf('/') + 1);
+  const name = fileName(path);
+  // Not a document the agent wrote: a Markdown file of the chat's folder, as it is on the computer.
+  const [file, setFile] = useState<{ text: string } | { error: string } | undefined>(undefined);
+  const fromFile = d?.text === undefined && READABLE_DOCUMENT.test(path);
+  useEffect(() => {
+    if (!fromFile) return undefined;
+    let alive = true;
+    client.rpc({ t: 'file.read', sessionId, path }).then(
+      (f) => {
+        if (alive) setFile({ text: f.text });
+        return f;
+      },
+      (err: unknown) => {
+        if (alive) setFile({ error: err instanceof Error ? err.message : String(err) });
+      },
+    );
+    return () => {
+      alive = false;
+    };
+  }, [sessionId, path, fromFile]);
+  const text = d?.text ?? (fromFile && file !== undefined && 'text' in file ? file.text : undefined);
   return (
     <>
       <div class="sheet-head">
@@ -50,9 +71,15 @@ function DocumentPane({
         <GlassButton icon="close" label="Close" iconSize={18} onClick={close} testid="document-pane-close" />
       </div>
       <div class="sheet-scroll doc-body" data-testid="document-view">
-        {d?.text === undefined ? (
+        {text === undefined ? (
           <div class="tool-pane-note">
-            {chatOf(sessionId).loaded.value ? (
+            {fromFile ? (
+              file !== undefined && 'error' in file ? (
+                file.error
+              ) : (
+                <Spinner size={18} />
+              )
+            ) : chatOf(sessionId).loaded.value ? (
               'This document is not in the chat any more.'
             ) : (
               <Spinner size={18} />
@@ -60,8 +87,10 @@ function DocumentPane({
           </div>
         ) : (
           <>
-            <Markdown text={d.text} />
-            {d.textTruncated && <p class="tool-note">The rest of this document is on your computer.</p>}
+            <Markdown text={text} />
+            {d?.textTruncated === true && (
+              <p class="tool-note">The rest of this document is on your computer.</p>
+            )}
           </>
         )}
       </div>

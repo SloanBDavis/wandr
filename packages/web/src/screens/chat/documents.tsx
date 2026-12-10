@@ -4,7 +4,7 @@ import type { ChatItem, ToolDetail } from '@wandr/protocol';
 import { client } from '../../lib/client';
 import { openBesideChat, route } from '../../lib/nav';
 import { ask, inMacApp } from '../../lib/shell';
-import { findDocument, sessions, type ChatState } from '../../lib/state';
+import { findDocument, sessionById, sessions, type ChatState } from '../../lib/state';
 import { haptic } from '../../lib/util';
 import { wide } from '../../ui/drawer';
 import { GlassButton } from '../../ui/glass';
@@ -17,13 +17,16 @@ type DocumentDetail = Extract<ToolDetail, { type: 'document' }>;
 /** What a plan that waits for review is answered with. */
 export const PROCEED = 'Proceed';
 
-/** The document, full screen, as Markdown. */
-export function openDocument(d: DocumentDetail): void {
+/**
+ * The document, full screen, as Markdown. `sessionId`: the chat it was read in (a file of
+ * its folder), else the focused one.
+ */
+export function openDocument(d: DocumentDetail, sessionId?: string): void {
   if (d.text === undefined) return;
   const text = d.text;
-  // On a wide screen it can have a tile beside the chat it is from (the focused one).
+  // On a wide screen it can have a tile beside the chat it is from.
   const r = route.peek();
-  const chat = wide.peek() && r.name === 'session' ? r.id : undefined;
+  const chat = !wide.peek() ? undefined : (sessionId ?? (r.name === 'session' ? r.id : undefined));
   openSheet(
     (close) => (
       <>
@@ -45,7 +48,7 @@ export function openDocument(d: DocumentDetail): void {
           <h2>{d.title}</h2>
           <GlassButton icon="close" label="Close" iconSize={18} onClick={close} testid="document-close" />
         </div>
-        <div class="sheet-scroll doc-body" data-testid="document-view">
+        <div class="sheet-scroll doc-body" data-testid="document-view" data-session-id={sessionId}>
           <Markdown text={text} />
           {d.textTruncated && <p class="tool-note">The rest of this document is on your computer.</p>}
         </div>
@@ -55,7 +58,27 @@ export function openDocument(d: DocumentDetail): void {
   );
 }
 
-const away = (): void => toast('That file is on your computer', 'laptop');
+const AWAY = 'That file is on your computer';
+const away = (): void => toast(AWAY, 'laptop');
+
+/** What the computer reads for the app to show (`file.read`): Markdown. */
+export const READABLE_DOCUMENT = /\.(?:md|markdown)$/i;
+
+/** The file's name, from its path. */
+export const fileName = (path: string): string => path.slice(path.lastIndexOf('/') + 1);
+
+/** `path` made absolute: a relative one is in the chat's folder. Undefined when that is not known. */
+function absolute(path: string, sessionId: string | undefined): string | undefined {
+  if (path.startsWith('/')) return path;
+  const cwd = sessionId === undefined ? undefined : sessionById(sessionId)?.cwd;
+  if (cwd === undefined || path.startsWith('~')) return undefined;
+  const parts: string[] = [];
+  for (const part of `${cwd}/${path}`.split('/')) {
+    if (part === '..') parts.pop();
+    else if (part !== '' && part !== '.') parts.push(part);
+  }
+  return `/${parts.join('/')}`;
+}
 
 /** In the Mac app on the computer itself: the file in its own app (an older app does not know how). */
 async function openOnThisMac(path: string): Promise<void> {
@@ -66,15 +89,40 @@ async function openOnThisMac(path: string): Promise<void> {
   }
 }
 
+/** Where the app cannot show the file: in the Mac app on that computer, its own app opens it. */
+function elsewhere(path: string | undefined, why?: string): void {
+  if (path !== undefined && inMacApp() && window['__wandrLocal'] === true) void openOnThisMac(path);
+  else toast(why ?? AWAY, 'laptop');
+}
+
+/** A Markdown file of the chat, as it is on the computer now. */
+async function openFile(sessionId: string, path: string, abs: string | undefined): Promise<void> {
+  try {
+    const file = await client.rpc({ t: 'file.read', sessionId, path });
+    openDocument(
+      { type: 'document', path: file.path, title: fileName(file.path), text: file.text },
+      sessionId,
+    );
+  } catch (err) {
+    // Refused (outside the chat's folder, not there) or not reachable: its words.
+    elsewhere(abs, err instanceof Error ? err.message : undefined);
+  }
+}
+
 /**
- * A link in the chat to a file on the computer: the document the agent wrote there, if this
- * phone has it. In the Mac app on that computer, any other such file opens in its own app.
+ * A link in the chat to a file on the computer (`sessionId`: the chat's, for a path in its
+ * folder): the document the agent wrote there, if this device has it; else a Markdown file
+ * as the computer reads it now. In the Mac app on that computer, any other such file (a
+ * text file, one the computer would not read) opens in its own app.
  */
-export function openDocumentAt(path: string): void {
-  const d = findDocument(path);
+export function openDocumentAt(path: string, inChat?: string): void {
+  const r = route.peek();
+  const sessionId = inChat ?? (r.name === 'session' ? r.id : undefined);
+  const abs = absolute(path, sessionId);
+  const d = abs === undefined ? undefined : findDocument(abs);
   if (d) openDocument(d);
-  else if (inMacApp() && window['__wandrLocal'] === true) void openOnThisMac(path);
-  else away();
+  else if (sessionId !== undefined && READABLE_DOCUMENT.test(path)) void openFile(sessionId, path, abs);
+  else elsewhere(abs);
 }
 
 /**
@@ -114,7 +162,7 @@ export function DocumentCard({
         type="button"
         class="doc-open"
         disabled={!ready}
-        onClick={() => openDocument(d)}
+        onClick={() => openDocument(d, sessionId)}
         data-testid="document-open"
       >
         <span class="doc-icon">

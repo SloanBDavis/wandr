@@ -751,10 +751,11 @@ export type ClientMessage =
   /** Opens a pull request for the branch checked out, pushing it first. Result: GitPr */
   | { t: 'git.createPr'; id: string; sessionId: string; title: string; body: string; draft?: boolean }
   /**
-   * A web page the chat's agent wrote (`.html`, `.htm`, `.svg`), as it is on disk now, to
-   * preview it. `path` is absolute, `~/…`, or relative to the chat's folder; only files
-   * inside the chat's folder or its repository are read (symlinks resolved), up to 2 MB.
-   * Result: FileText
+   * A web page the chat's agent wrote (`.html`, `.htm`, `.svg`), to preview it, or a
+   * Markdown file (`.md`, `.markdown`), to show it as a document: as it is on disk now.
+   * `path` is absolute, `~/…`, or relative to the chat's folder; only files inside the
+   * chat's folder or its repository are read (symlinks resolved, the type told by the
+   * real file's name), up to 2 MB. Result: FileText
    */
   | { t: 'file.read'; id: string; sessionId: string; path: string }
   /**

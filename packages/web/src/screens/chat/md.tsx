@@ -62,8 +62,11 @@ function onMdClick(e: MouseEvent): void {
   if (doc?.dataset['doc'] !== undefined) {
     e.preventDefault();
     const path = doc.dataset['doc'];
+    // The chat it is in (a document shown beside or over a chat says which): a path
+    // relative to its folder is read there.
+    const sessionId = doc.closest<HTMLElement>('[data-session-id]')?.dataset['sessionId'] || undefined;
     // Loaded here, not imported: the document viewer itself renders Markdown.
-    void import('./documents').then((m) => m.openDocumentAt(path));
+    void import('./documents').then((m) => m.openDocumentAt(path, sessionId));
   }
 }
 
