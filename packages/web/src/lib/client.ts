@@ -63,6 +63,7 @@ const NOW_OR_NEVER: ReadonlySet<ClientMessage['t']> = new Set([
   'sub',
   'unsub',
   'term.input',
+  'term.clear',
   'chat.interrupt',
   'chat.unqueue',
   'chat.sendQueued',

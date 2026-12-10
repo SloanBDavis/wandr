@@ -208,6 +208,7 @@ The demo host also has Antigravity not installed, slash commands, and All-chats 
 | `term-font-smaller`, `term-font-larger`                                                                                                                | text size (on a wide screen, items of the title's menu)                                       |
 | `term-keybar`                                                                                                                                          | accessory key bar (hidden on a computer unless asked for)                                     |
 | `menu-term-keys`                                                                                                                                       | title's menu: show or hide the key bar                                                        |
+| `menu-term-clear`                                                                                                                                      | title's menu: clear the screen and its scrollback, here and on the computer                   |
 | `key-esc`, `key-tab`, `key-ctrl`, `key-alt` [`aria-pressed`], `key-left`, `key-up`, `key-down`, `key-right`, `key-paste`, `key-ctrl-c`, `key-keyboard` | keys                                                                                          |
 
 ## Desktop: palette, tiles, right-click

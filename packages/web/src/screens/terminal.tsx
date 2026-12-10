@@ -334,7 +334,16 @@ export default function TerminalScreen({
       {
         items: [
           { label: 'Rename', icon: 'pencil', onSelect: () => void renameSession(s) },
-          { label: 'Clear screen', icon: 'refresh', onSelect: () => termRef.current?.clear() },
+          {
+            label: 'Clear screen',
+            icon: 'refresh',
+            testid: 'menu-term-clear',
+            onSelect: () => {
+              // The daemon forgets its scrollback too, or coming back would bring it back.
+              termRef.current?.clear();
+              client.send({ t: 'term.clear', sessionId });
+            },
+          },
           ...(fontInMenu
             ? [
                 {

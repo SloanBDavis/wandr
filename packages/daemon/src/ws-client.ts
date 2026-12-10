@@ -710,8 +710,7 @@ export class Connection implements Subscriber {
         this.terminal(msg.sessionId)?.resize(msg.cols, msg.rows);
         return;
       case 'term.clear':
-        // Placeholder until the terminal can forget its scrollback (TerminalSession.clear).
-        this.terminal(msg.sessionId);
+        this.terminal(msg.sessionId)?.clear();
         return;
       case 'push.subscribe':
         this.rpc(msg.id, () => {

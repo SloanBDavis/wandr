@@ -181,6 +181,25 @@ test('a terminal that ended does not mark the next one shown in its place as end
   await expect(screen(phone)).toContainText('still-2');
 });
 
+test('Clear screen is kept: coming back to the terminal does not bring the old lines back', async ({
+  phone,
+}) => {
+  const id = await term(phone);
+  await run(phone, 'echo before-$((2+3))');
+  await expect(screen(phone)).toContainText('before-5');
+  await phone.testId('term-title').click();
+  await phone.testId('menu-term-clear').click();
+  await expect(screen(phone)).not.toContainText('before-5');
+  await phone.testId('terminal').click();
+  await run(phone, 'echo after-$((3+4))');
+  await expect(screen(phone)).toContainText('after-7');
+  // Away and back: the daemon's screen was cleared too, so its snapshot has no old lines.
+  await startNewChat(phone);
+  await openChat(phone, id);
+  await expect(screen(phone)).toContainText('after-7');
+  await expect(screen(phone)).not.toContainText('before-5');
+});
+
 test.describe('on a computer', () => {
   test.use({ phoneOptions: DESKTOP });
 
