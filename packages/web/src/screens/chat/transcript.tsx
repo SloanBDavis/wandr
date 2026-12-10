@@ -3,10 +3,13 @@ import type { Signal } from '@preact/signals';
 import type { ChatItem } from '@wandr/protocol';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { ChatState } from '../../lib/state';
+import { keyOf as keyName, withMod } from '../../lib/keys';
 import { duration } from '../../lib/util';
 import { Icon, Spinner } from '../../ui/icons';
+import { overlayOpen } from '../../ui/overlay';
 import { PermissionCard, QuestionCard } from './asks';
 import { DocumentCard } from './documents';
+import { FindBar, centerIn, findMatches, mark, revealed, unmark, useReveal, type Match } from './find';
 import { NoticeRow, PendingBubble, TextBlock, ThinkingBlock, TurnFooter, UserBubble } from './items';
 import { TaskCard, TodoCard, ToolGroup, activityOf } from './tools';
 
@@ -52,7 +55,8 @@ function grouped(chat: ChatState, ids: string[]): Block[] {
  * into one line that opens, one per stretch between two things it said.
  * Something waiting for the user (an approval, a question), warnings, the
  * current plan and the documents the agent wrote (the latest version of each)
- * stay in view too.
+ * stay in view too, and so do sub-agents, in their place: each is a unit of
+ * work of its own, to follow while it runs and to find again once done.
  */
 function blocksOf(chat: ChatState, ids: string[], asks: string[], running: boolean): Block[] {
   const out: Block[] = [];
@@ -88,26 +92,35 @@ function blocksOf(chat: ChatState, ids: string[], asks: string[], running: boole
       (stays ? inView : work).push(id);
     }
     const live = turnId === undefined && last && running;
-    const isText = (id: string): boolean => kindOf(id) === 'text';
-    if (work.filter((id) => !isText(id)).length < FOLD_FROM) out.push(...grouped(chat, work));
+    // What the agent said, and its sub-agents: in view where they are, between folded stretches.
+    const inPlace = (id: string): boolean => {
+      const item = chat.items.get(id)?.peek();
+      return item?.kind === 'text' || (item?.kind === 'tool' && item.name === 'Task');
+    };
+    if (work.filter((id) => !inPlace(id)).length < FOLD_FROM) out.push(...grouped(chat, work));
     else {
-      // Folded stretch by stretch: what the agent said between them stays in view.
+      // Folded stretch by stretch: what stays in view stands between them.
       const tsOf = (id: string | undefined): number | undefined =>
         id === undefined ? undefined : chat.items.get(id)?.peek().ts;
       const stretches: string[][] = [[]];
       for (const id of work) {
-        if (isText(id)) stretches.push([id], []);
+        if (inPlace(id)) stretches.push([id], []);
         else stretches.at(-1)?.push(id);
       }
-      const steps = stretches.filter((x) => x.length > 0 && !isText(x[0] ?? ''));
+      const steps = stretches.filter((x) => x.length > 0 && !inPlace(x[0] ?? ''));
       for (const [i, x] of stretches.entries()) {
         if (x.length === 0) continue;
-        if (isText(x[0] ?? '')) {
+        if (inPlace(x[0] ?? '')) {
           out.push(...grouped(chat, x));
           continue;
         }
         const next = stretches.slice(i + 1).find((y) => y.length > 0)?.[0];
         const final = next === undefined;
+        // Thoughts alone, no step (and something after them): a thought folds already.
+        if (!final && !x.some((id) => kindOf(id) === 'tool')) {
+          out.push(...grouped(chat, x));
+          continue;
+        }
         // Only the last stretch, with nothing after it yet, is still being worked on.
         const until =
           next !== undefined ? tsOf(next) : steps.length > 1 ? tsOf(answer[0] ?? turnId) : undefined;
@@ -187,6 +200,8 @@ export function Transcript({
     if (jump.peek() !== v) jump.value = v;
   };
   const anchorRef = useRef<{ h: number; top: number } | null>(null);
+  const allRef = useRef(all);
+  allRef.current = all;
 
   const hidden = Math.max(0, all.length - limit);
   const shown = hidden ? all.slice(hidden) : all;
@@ -325,8 +340,22 @@ export function Transcript({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only on first load
   }, [loaded]);
 
+  const find = useFind(
+    chat,
+    scrollRef,
+    (m) => {
+      // Mounted, if it is further up than what is: everything from its block down.
+      const at = allRef.current.findIndex((b) => (b.k === 'one' ? b.id === m.top : b.ids.includes(m.top)));
+      if (at >= 0) setLimit((l) => Math.max(l, allRef.current.length - at));
+    },
+    () => {
+      stickRef.current = false;
+    },
+  );
+
   return (
     <>
+      {find}
       <div class="transcript" ref={contentRef} data-testid="transcript">
         {hidden > 0 && (
           <div class="transcript-more">
@@ -346,6 +375,108 @@ export function Transcript({
         <Working chat={chat} running={running} folded={all.at(-1)?.k === 'work'} />
       </div>
     </>
+  );
+}
+
+/**
+ * ⌘F (Ctrl+F): find in this chat, in the whole transcript, mounted or not. Only the chat
+ * in view in the focused tile answers it, and not while a terminal or a dialog has the
+ * keyboard. A match is shown in place: what folds it away opens (see `useReveal`).
+ * `mount` makes sure the transcript has the match's block mounted; `hold` stops it following new content.
+ */
+function useFind(
+  chat: ChatState,
+  scrollRef: RefObject<HTMLDivElement | null>,
+  mount: (m: Match) => void,
+  hold: () => void,
+): JSX.Element | null {
+  /** `at`: the current match; past the end means the last (the newest, nearest the reader). */
+  const [state, setState] = useState<{ query: string; at: number; focus: number } | null>(null);
+  const ids = chat.ids.value;
+  const query = state?.query ?? '';
+  const matches = useMemo(() => {
+    // New items may match too: found again as the transcript grows.
+    void ids;
+    return findMatches(chat, query);
+  }, [chat, query, ids]);
+  const at = matches.length > 0 ? Math.min(state?.at ?? 0, matches.length - 1) : -1;
+  const current = matches[at];
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.defaultPrevented || !withMod(e) || keyName(e) !== 'f' || overlayOpen()) return;
+      const el = scrollRef.current;
+      if (!el || el.offsetParent === null || el.closest('.pane:not(.focused)')) return;
+      if (e.target instanceof Element && e.target.closest('.xterm')) return;
+      e.preventDefault();
+      setState((f) => ({ query: f?.query ?? '', at: f?.at ?? Infinity, focus: (f?.focus ?? 0) + 1 }));
+    };
+    addEventListener('keydown', onKey);
+    return () => removeEventListener('keydown', onKey);
+  }, [scrollRef]);
+
+  // Shown: mounted, opened, marked and brought to the middle of the view (a moment after
+  // the last key typed).
+  const open = state !== null;
+  const shownId = current?.id;
+  useEffect(() => {
+    if (!open || !current) {
+      unmark();
+      revealed.value = null;
+      return undefined;
+    }
+    let frame = 0;
+    const timer = setTimeout(() => {
+      mount(current);
+      revealed.value = current;
+      let frames = 0;
+      const go = (): void => {
+        const sc = scrollRef.current;
+        if (!sc) return;
+        const el = sc.querySelector(`[data-item="${CSS.escape(current.id)}"]`);
+        const range = el ? mark(el, query) : undefined;
+        // What opens to show it takes a frame or two; then what is there will do.
+        if (!range && frames++ < 10) {
+          frame = requestAnimationFrame(go);
+          return;
+        }
+        const target = range ?? el ?? sc.querySelector(`[data-item="${CSS.escape(current.top)}"]`);
+        if (!target) return;
+        // Away from the end now: the view must not follow new content back there.
+        hold();
+        centerIn(sc, target);
+      };
+      frame = requestAnimationFrame(go);
+    }, 120);
+    return () => {
+      clearTimeout(timer);
+      cancelAnimationFrame(frame);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the match by its id: a new list of the same matches is not a new one
+  }, [open, shownId, query]);
+
+  // Gone with the chat.
+  useEffect(
+    () => () => {
+      unmark();
+      revealed.value = null;
+    },
+    [],
+  );
+
+  if (!state) return null;
+  return (
+    <FindBar
+      query={query}
+      setQuery={(q) => setState((f) => ({ query: q, at: Infinity, focus: f?.focus ?? 0 }))}
+      at={at}
+      count={matches.length}
+      focus={state.focus}
+      step={(by) =>
+        setState((f) => f && { ...f, at: matches.length ? (at + by + matches.length) % matches.length : 0 })
+      }
+      close={() => setState(null)}
+    />
   );
 }
 
@@ -379,8 +510,8 @@ function useElapsed(since: number | undefined, on: boolean): number {
 /**
  * A turn's work in one line: what the agent is doing now while it runs
  * ("Reading app.ts · 12 steps · 1m 4s"), how much it did once it is done
- * ("Worked for 2m 10s · 14 steps"). A click opens every step. Sub-agents that
- * are still running stay in view under it.
+ * ("Worked for 2m 10s · 14 steps"). A click opens every step. Sub-agents are
+ * never folded into it (see blocksOf).
  */
 function Work({
   b,
@@ -394,6 +525,10 @@ function Work({
   agent: string;
 }): JSX.Element {
   const [open, setOpen] = useState(false);
+  useReveal(
+    (m) => b.ids.includes(m.top),
+    () => setOpen(true),
+  );
   const first = chat.items.get(b.ids[0] ?? '')?.peek();
   const lastSig = chat.items.get(b.ids.at(-1) ?? '');
   const last = lastSig?.value;
@@ -407,12 +542,6 @@ function Work({
         ? turn.durationMs
         : Math.max(0, (last?.ts ?? 0) - (first?.ts ?? 0));
   const count = steps > 0 ? `${steps} ${steps === 1 ? 'step' : 'steps'}` : '';
-  const agents = b.live
-    ? b.ids.filter((id) => {
-        const t = chat.items.get(id)?.value;
-        return t?.kind === 'tool' && t.name === 'Task' && t.status === 'running';
-      })
-    : [];
   return (
     <div
       class={`work ${open ? 'open' : ''} ${b.live ? 'live' : ''}`}
@@ -437,7 +566,7 @@ function Work({
         <span class="work-meta">{[count, b.live ? duration(elapsed) : ''].filter(Boolean).join(' · ')}</span>
         <Icon name={open ? 'up' : 'down'} size={13} stroke={2.5} class="work-chev" />
       </button>
-      {open ? (
+      {open && (
         <div class="work-body" data-testid="work-body">
           {grouped(chat, b.ids).map((x) => (
             <div class="block" key={keyOf(x)}>
@@ -445,11 +574,6 @@ function Work({
             </div>
           ))}
         </div>
-      ) : (
-        agents.map((id) => {
-          const sig = chat.items.get(id);
-          return sig ? <TaskCard key={id} chat={chat} item={sig} /> : null;
-        })
       )}
     </div>
   );

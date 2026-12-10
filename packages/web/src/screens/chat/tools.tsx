@@ -1,8 +1,12 @@
-import { h, type JSX } from 'preact';
-import { useMemo, useState } from 'preact/hooks';
-import type { Signal } from '@preact/signals';
+import { createContext, h, type JSX, type RefObject } from 'preact';
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { signal, type Signal } from '@preact/signals';
 import type { ChatItem, PreviewServer, ToolDetail, ToolItem } from '@wandr/protocol';
-import { ansiToHtml } from '../../lib/ansi';
+import { ansiLines, ansiText, escapeHtml } from '../../lib/ansi';
+import { isRecord } from '../../lib/guards';
+import { load, save } from '../../lib/storage';
+import { copyText } from '../../lib/util';
+import { wide } from '../../ui/drawer';
 import { rendererOf } from '../../lib/mods';
 import { ModBoundary } from '../../ui/mod-ui';
 import { childrenOf, type ChatState } from '../../lib/state';
@@ -14,6 +18,8 @@ import { client } from '../../lib/client';
 import { openSheet, toast } from '../../ui/overlay';
 import { openDocument } from './documents';
 import { Markdown } from './md';
+import { ThinkingBlock } from './items';
+import { useReveal } from './find';
 import { PreviewChips, PreviewStrip } from '../preview/strip';
 
 // ------------------------------------------------------------ naming
@@ -104,29 +110,111 @@ export function summarize(tools: ToolItem[]): string {
 
 // ------------------------------------------------------------ details
 
+/** Lines of a long output in view before the rest is asked for. */
+const OUTPUT_LINES = 24;
+
+/** Inside the sheet that watches one running thing: its output whole, the sheet following it. */
+const Watching = createContext(false);
+
+/** Copies `text`, and says so. */
+function copy(text: string): void {
+  void copyText(text).then((ok) => ok && toast('Copied', 'check'));
+}
+
+/** A button that copies, shown when the pointer is over what it copies (none on a touch screen). */
+function HoverCopy({
+  label,
+  text,
+  class: cls = '',
+}: {
+  label: string;
+  text: () => string;
+  class?: string;
+}): JSX.Element {
+  return (
+    <button
+      type="button"
+      class={`hover-copy ${cls}`}
+      aria-label={label}
+      title={label}
+      onClick={(e) => {
+        e.stopPropagation();
+        copy(text());
+      }}
+    >
+      <Icon name="copy" size={13} stroke={2} />
+    </button>
+  );
+}
+
+const more = (n: number, where: string): string => `Show ${n} ${where} ${n === 1 ? 'line' : 'lines'}`;
+
+/**
+ * What a step printed. A long one shows its first lines, or for a command its last ones
+ * (where errors and the latest progress are), and the rest on request. A command's output
+ * keeps its end in view as it grows, until the reader scrolls up in it.
+ */
 function Output({
+  id,
   text,
   truncated,
   ansi = true,
+  tail = false,
 }: {
+  /** The step's id: the search opens the whole output when it shows the step. */
+  id?: string;
   text: string;
   truncated?: boolean;
   ansi?: boolean;
+  tail?: boolean;
 }): JSX.Element {
+  const watching = useContext(Watching);
+  const limit = watching ? 2000 : OUTPUT_LINES;
   const [all, setAll] = useState(false);
-  const lines = text.split('\n');
-  const long = lines.length > 24;
-  const shown = long && !all ? lines.slice(0, 24).join('\n') : text;
-  const html = useMemo(() => (ansi ? ansiToHtml(shown) : null), [shown, ansi]);
+  useReveal(
+    (m) => m.id === id,
+    () => setAll(true),
+  );
+  const rows = useMemo(() => {
+    const out = ansi ? ansiLines(text) : text.split('\n').map(escapeHtml);
+    // The line end after the last line is not one more (empty) line.
+    if (out.length > 1 && out.at(-1) === '') out.pop();
+    return out;
+  }, [text, ansi]);
+  const hidden = rows.length > limit && !all ? rows.length - limit : 0;
+  const html = (hidden === 0 ? rows : tail ? rows.slice(-limit) : rows.slice(0, limit)).join('\n');
+  const preRef = useRef<HTMLPreElement>(null);
+  const pinnedRef = useRef(true);
+  useLayoutEffect(() => {
+    const el = preRef.current;
+    if (el && tail && pinnedRef.current) el.scrollTop = el.scrollHeight;
+  }, [html, tail]);
   return (
     <div class="tool-output">
-      {html !== null ? <pre dangerouslySetInnerHTML={{ __html: html }} /> : <pre>{shown}</pre>}
-      {long && !all && (
-        <button type="button" class="tool-more" onClick={() => setAll(true)}>
-          Show {lines.length - 24} more lines
+      {hidden > 0 && tail && (
+        <button type="button" class="tool-more top" onClick={() => setAll(true)} data-testid="output-earlier">
+          {more(hidden, 'earlier')}
         </button>
       )}
-      {truncated && (all || !long) && <div class="tool-note">Output truncated by the host</div>}
+      <pre
+        ref={preRef}
+        dangerouslySetInnerHTML={{ __html: html }}
+        onScroll={
+          tail
+            ? (e) => {
+                const el = e.currentTarget;
+                pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 8;
+              }
+            : undefined
+        }
+      />
+      <HoverCopy class="out-copy" label="Copy the output" text={() => (ansi ? ansiText(text) : text)} />
+      {hidden > 0 && !tail && (
+        <button type="button" class="tool-more" onClick={() => setAll(true)}>
+          {more(hidden, 'more')}
+        </button>
+      )}
+      {truncated && hidden === 0 && <div class="tool-note">Output truncated by the host</div>}
     </div>
   );
 }
@@ -170,40 +258,226 @@ function parsePatch(patch: string): DiffLine[] {
   return out;
 }
 
-export function DiffView({ patch, max = 60 }: { patch: string; max?: number }): JSX.Element {
+/** The diff's file type, from its path or the patch's own header: a language to highlight it in. */
+function langOf(path: string | undefined, patch: string): string | undefined {
+  const file =
+    path ??
+    /^\+\+\+ b\/(.+)$/m.exec(patch)?.[1] ??
+    /^--- a\/(.+)$/m.exec(patch)?.[1] ??
+    /^diff --git a\/\S+ b\/(\S+)/m.exec(patch)?.[1];
+  return file ? /\.(\w+)$/.exec(file)?.[1]?.toLowerCase() : undefined;
+}
+
+/** Highlighted HTML cut into lines, each closing the spans still open and the next reopening them. */
+function splitHtml(html: string): string[] {
+  const out: string[] = [];
+  const open: string[] = [];
+  let cur = '';
+  for (const [t] of html.matchAll(/<span[^>]*>|<\/span>|\n|[^<\n]+/g)) {
+    if (t === '\n') {
+      out.push(cur + '</span>'.repeat(open.length));
+      cur = open.join('');
+      continue;
+    }
+    if (t.startsWith('<span')) open.push(t);
+    else if (t === '</span>') open.pop();
+    cur += t;
+  }
+  out.push(cur + '</span>'.repeat(open.length));
+  return out;
+}
+
+/**
+ * Each line of the diff highlighted, by its key: hunk by hunk, the old side and the new side
+ * each as the code they are. Null for a language the highlighter does not know.
+ */
+async function highlightDiff(lines: DiffLine[], lang: string): Promise<Map<string, string> | null> {
+  // The highlighter comes with the Markdown module, loaded on demand (not on the first screen).
+  const { highlightCode } = await import('./markdown');
+  if ((await highlightCode('', lang)) === null) return null;
+  const hunks: DiffLine[][] = [[]];
+  for (const l of lines) {
+    if (l.kind === 'hunk') hunks.push([]);
+    else hunks.at(-1)?.push(l);
+  }
+  // Each side of each hunk; the new side after the old, so a line both have (context) is the new one's.
+  const parts = hunks.flatMap((hunk) => [
+    hunk.filter((l) => l.kind !== 'add'),
+    hunk.filter((l) => l.kind !== 'del'),
+  ]);
+  const htmls = await Promise.all(
+    parts.map((part) => highlightCode(part.map((l) => l.text).join('\n'), lang)),
+  );
+  const out = new Map<string, string>();
+  for (const [p, part] of parts.entries()) {
+    const html = htmls[p];
+    if (html) for (const [i, line] of splitHtml(html).entries()) out.set(part[i]?.key ?? '', line);
+  }
+  return out;
+}
+
+interface SplitRow {
+  key: string;
+  hunk?: DiffLine;
+  left?: DiffLine;
+  right?: DiffLine;
+}
+
+/** The diff side by side: what was removed beside what replaced it, context on both sides. */
+function pairUp(lines: DiffLine[]): SplitRow[] {
+  const rows: SplitRow[] = [];
+  let dels: DiffLine[] = [];
+  let adds: DiffLine[] = [];
+  const flush = (): void => {
+    for (let i = 0; i < Math.max(dels.length, adds.length); i++) {
+      const left = dels[i];
+      const right = adds[i];
+      rows.push({
+        key: `p${(left ?? right)?.key ?? i}`,
+        ...(left ? { left } : {}),
+        ...(right ? { right } : {}),
+      });
+    }
+    dels = [];
+    adds = [];
+  };
+  for (const l of lines) {
+    if (l.kind === 'del') {
+      if (adds.length > 0) flush();
+      dels.push(l);
+    } else if (l.kind === 'add') adds.push(l);
+    else {
+      flush();
+      rows.push(l.kind === 'hunk' ? { key: l.key, hunk: l } : { key: l.key, left: l, right: l });
+    }
+  }
+  flush();
+  return rows;
+}
+
+/** Side by side (where the window is wide enough) or in one column: the reader's choice, kept. */
+const diffSplit = signal(load('pc.diffSplit', false, (v): v is boolean => typeof v === 'boolean'));
+
+function DiffText({ l, hl }: { l: DiffLine; hl: Map<string, string> | null }): JSX.Element {
+  const html = hl?.get(l.key);
+  return (
+    <>
+      <span class="d-s">{l.kind === 'add' ? '+' : l.kind === 'del' ? '−' : ' '}</span>
+      {html === undefined ? l.text : <span class="d-code" dangerouslySetInnerHTML={{ __html: html }} />}
+    </>
+  );
+}
+
+/** One side of a row side by side: its line number and its text, or nothing on that side. */
+function Side({ l, n, hl }: { l?: DiffLine; n?: number; hl: Map<string, string> | null }): JSX.Element {
+  const cls = `s-${l?.kind ?? 'none'}`;
+  return (
+    <>
+      <td class={`d-n ${cls}`}>{n}</td>
+      <td class={`d-t ${cls}`}>{l && <DiffText l={l} hl={hl} />}</td>
+    </>
+  );
+}
+
+export function DiffView({
+  patch,
+  path,
+  max = 60,
+}: {
+  patch: string;
+  /** The file's path, for its language (else the patch's header says). */
+  path?: string;
+  max?: number;
+}): JSX.Element {
   const lines = useMemo(() => parsePatch(patch), [patch]);
   const [all, setAll] = useState(false);
-  const shown = all ? lines : lines.slice(0, max);
+  const [hl, setHl] = useState<Map<string, string> | null>(null);
+  const lang = langOf(path, patch);
+  useEffect(() => {
+    setHl(null);
+    if (lang === undefined) return undefined;
+    const gone = new AbortController();
+    void (async () => {
+      const m = await highlightDiff(lines, lang);
+      if (!gone.signal.aborted) setHl(m);
+    })();
+    return () => gone.abort();
+  }, [lines, lang]);
+  const split = diffSplit.value && wide.value;
+  const rows = useMemo(() => (split ? pairUp(lines) : null), [split, lines]);
+  const total = rows ? rows.length : lines.length;
   return (
-    <div class="diff" data-testid="diff-view">
+    <div class={`diff${hl ? ' hl' : ''}${split ? ' split' : ''}`} data-testid="diff-view" data-split={split}>
+      {wide.value && (
+        <button
+          type="button"
+          class="diff-mode"
+          aria-pressed={split}
+          aria-label={split ? 'Show in one column' : 'Show side by side'}
+          title={split ? 'One column' : 'Side by side'}
+          data-testid="diff-split"
+          onClick={() => {
+            diffSplit.value = !diffSplit.value;
+            save('pc.diffSplit', diffSplit.value);
+          }}
+        >
+          <Icon name="split" size={13} stroke={2.1} />
+        </button>
+      )}
       <div class="diff-scroll">
         <table>
+          {/* Fixed columns side by side: a hunk's line (one cell over three) does not set them. */}
+          {rows && (
+            <colgroup>
+              <col class="c-n" />
+              <col />
+              <col class="c-n" />
+              <col />
+            </colgroup>
+          )}
           <tbody>
-            {shown.map((l) =>
-              l.kind === 'hunk' ? (
-                <tr key={l.key} class="d-hunk">
-                  <td class="d-n" colSpan={2} aria-hidden="true">
-                    {' '}
-                  </td>
-                  <td class="d-t">{l.text || '⋯'}</td>
-                </tr>
-              ) : (
-                <tr key={l.key} class={`d-${l.kind}`}>
-                  <td class="d-n">{l.kind === 'add' ? '' : l.a}</td>
-                  <td class="d-n">{l.kind === 'del' ? '' : l.b}</td>
-                  <td class="d-t">
-                    <span class="d-s">{l.kind === 'add' ? '+' : l.kind === 'del' ? '−' : ' '}</span>
-                    {l.text}
-                  </td>
-                </tr>
-              ),
-            )}
+            {rows
+              ? (all ? rows : rows.slice(0, max)).map((r) =>
+                  r.hunk ? (
+                    <tr key={r.key} class="d-hunk">
+                      <td class="d-n" aria-hidden="true">
+                        {' '}
+                      </td>
+                      <td class="d-t" colSpan={3}>
+                        {r.hunk.text || '⋯'}
+                      </td>
+                    </tr>
+                  ) : (
+                    <tr key={r.key}>
+                      <Side l={r.left} n={r.left?.a} hl={hl} />
+                      <Side l={r.right} n={r.right?.b} hl={hl} />
+                    </tr>
+                  ),
+                )
+              : (all ? lines : lines.slice(0, max)).map((l) =>
+                  l.kind === 'hunk' ? (
+                    <tr key={l.key} class="d-hunk">
+                      <td class="d-n" colSpan={2} aria-hidden="true">
+                        {' '}
+                      </td>
+                      <td class="d-t">{l.text || '⋯'}</td>
+                    </tr>
+                  ) : (
+                    <tr key={l.key} class={`d-${l.kind}`}>
+                      <td class="d-n">{l.kind === 'add' ? '' : l.a}</td>
+                      <td class="d-n">{l.kind === 'del' ? '' : l.b}</td>
+                      <td class="d-t">
+                        <DiffText l={l} hl={hl} />
+                      </td>
+                    </tr>
+                  ),
+                )}
           </tbody>
         </table>
       </div>
-      {lines.length > max && !all && (
+      {total > max && !all && (
         <button type="button" class="tool-more" onClick={() => setAll(true)}>
-          Show {lines.length - max} more lines
+          Show {total - max} more lines
         </button>
       )}
     </div>
@@ -218,6 +492,7 @@ export function CommandBox({ command, cwd }: { command: string; cwd?: string }):
         <span class="cmd-prompt">$</span>
         {command}
       </code>
+      <HoverCopy class="cmd-copy" label="Copy the command" text={() => command} />
     </div>
   );
 }
@@ -227,7 +502,7 @@ export function DetailView({ detail }: { detail: ToolDetail }): JSX.Element {
     case 'command':
       return <CommandBox command={detail.command} cwd={detail.cwd} />;
     case 'diff':
-      return <DiffView patch={detail.patch} />;
+      return <DiffView patch={detail.patch} path={detail.path} />;
     case 'file':
       return detail.content ? (
         <div class="tool-output">
@@ -380,22 +655,65 @@ function watch(chat: ChatState, id: string): void {
   openSheet(
     (close) => {
       const s = chat.items.get(id);
-      const t = s?.value;
       return (
-        <>
+        <Watching.Provider value>
           {s && <WatchHead chat={chat} item={s} close={close} />}
-          <div class="sheet-scroll watch-body">
-            {s &&
-              (t?.kind === 'tool' && t.name === 'Task' ? (
-                <TaskCard chat={chat} item={s} full />
-              ) : (
-                <ToolGroup chat={chat} ids={[id]} startOpen />
-              ))}
-          </div>
-        </>
+          {s ? <WatchBody chat={chat} item={s} /> : <div class="sheet-scroll watch-body" />}
+        </Watching.Provider>
       );
     },
     { testid: 'watch-sheet', label: 'Running', large: true },
+  );
+}
+
+/**
+ * Keeps the end of a scroller in view while `on` and what is in it (its first child) grows,
+ * until the reader scrolls up; back at the end, it follows again.
+ */
+function useFollow(ref: RefObject<HTMLElement | null>, on: boolean): void {
+  useEffect(() => {
+    const el = ref.current;
+    const inner = el?.firstElementChild;
+    if (!on || !el || !inner) return undefined;
+    let pinned = true;
+    let lastTop = el.scrollTop;
+    const toEnd = (): void => {
+      el.scrollTop = el.scrollHeight;
+      lastTop = el.scrollTop;
+    };
+    const onScroll = (): void => {
+      const top = el.scrollTop;
+      if (el.scrollHeight - top - el.clientHeight < 8) pinned = true;
+      else if (top < lastTop) pinned = false;
+      lastTop = top;
+    };
+    const ro = new ResizeObserver(() => {
+      if (pinned) toEnd();
+    });
+    ro.observe(inner);
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      ro.disconnect();
+      el.removeEventListener('scroll', onScroll);
+    };
+  }, [ref, on]);
+}
+
+/** The watch sheet's body: the sub-agent's whole view, or the command and its output, followed while it runs. */
+function WatchBody({ chat, item }: { chat: ChatState; item: Signal<ChatItem> }): JSX.Element {
+  const t = item.value;
+  const ref = useRef<HTMLDivElement>(null);
+  useFollow(ref, t.kind === 'tool' && t.status === 'running');
+  return (
+    <div class="sheet-scroll watch-body" ref={ref} data-testid="watch-body">
+      <div class="watch-content">
+        {t.kind === 'tool' && t.name === 'Task' ? (
+          <TaskCard chat={chat} item={item} full />
+        ) : (
+          <ToolGroup chat={chat} ids={[t.id]} startOpen />
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -509,7 +827,6 @@ function RunningChip({ chat, t }: { chat: ChatState; t: ToolItem }): JSX.Element
 
 interface ToolRowProps {
   item: Signal<ChatItem>;
-  nested?: boolean;
   sessionId: string;
   startOpen?: boolean;
 }
@@ -524,8 +841,9 @@ export function ToolRow(props: ToolRowProps): JSX.Element | null {
   if (r === undefined || t.kind !== 'tool') return <AppToolRow {...props} />;
   return (
     <div
-      class={`mod-tool${props.nested === true ? ' nested' : ''}`}
+      class="mod-tool"
       data-testid="mod-tool"
+      data-item={t.id}
       data-tool={t.name}
       data-status={t.status}
       data-mod={r.mod}
@@ -550,11 +868,43 @@ export function ToolRow(props: ToolRowProps): JSX.Element | null {
   );
 }
 
-function AppToolRow({ item, nested, sessionId, startOpen = false }: ToolRowProps): JSX.Element | null {
+/** A step that runs a command: its output is read from the end. */
+const isCommand = (t: ToolItem): boolean => t.name === 'Bash' || t.detail?.type === 'command';
+
+/**
+ * Whether the step's detail shows everything its input says. When it does not (a command line
+ * made from the step's title, a read of part of a file, a search's options), the raw input can
+ * be opened under it.
+ */
+function detailShowsInput(t: ToolItem): boolean {
+  const d = t.detail;
+  const input = t.input;
+  if (d === undefined || input === undefined || input === null) return true;
+  if (d.type === 'diff' || d.type === 'todos' || d.type === 'document') return true;
+  const values = typeof input === 'object' ? Object.values(input) : [input];
+  // A command: shown as given (its description and options are not what it does).
+  if (d.type === 'command') return values.some((v) => v === d.command);
+  const shown = (
+    d.type === 'file' ? [d.path, d.content] : d.type === 'search' ? [d.query, d.path] : [d.url]
+  ).filter((x): x is string => !!x);
+  // A path may be shown relative to the chat's folder, a file's content cut short.
+  const covered = (v: string): boolean =>
+    shown.some((x) => x === v || x.endsWith(v) || v.endsWith(x) || v.startsWith(x));
+  return values.every(
+    (v) => v === undefined || v === null || v === '' || v === false || (typeof v === 'string' && covered(v)),
+  );
+}
+
+function AppToolRow({ item, sessionId, startOpen = false }: ToolRowProps): JSX.Element | null {
   const t = item.value;
   const [open, setOpen] = useState(startOpen);
+  useReveal(
+    (m) => m.id === t.id,
+    () => setOpen(true),
+  );
   if (t.kind !== 'tool') return null;
   const hasBody = !!(t.detail || t.output || t.input !== undefined);
+  const command = isCommand(t);
   const page = pagePath(t);
   const head = (
     <button
@@ -578,8 +928,9 @@ function AppToolRow({ item, nested, sessionId, startOpen = false }: ToolRowProps
   );
   return (
     <div
-      class={`tool-row ${open ? 'open' : ''} st-${t.status} ${nested ? 'nested' : ''}`}
+      class={`tool-row ${open ? 'open' : ''} st-${t.status}`}
       data-testid="chat-item-tool"
+      data-item={t.id}
       data-tool={t.name}
       data-status={t.status}
       data-background={isBackground(t) ? 'true' : undefined}
@@ -608,13 +959,12 @@ function AppToolRow({ item, nested, sessionId, startOpen = false }: ToolRowProps
           {t.output !== undefined &&
             t.output !== '' &&
             (t.detail?.type !== 'diff' || t.status === 'error') && (
-              <Output text={t.output} truncated={t.outputTruncated} />
+              <Output id={t.id} text={t.output} truncated={t.outputTruncated} tail={command} />
             )}
-          {t.output === '' && t.status === 'done' && t.name === 'Bash' && (
-            <div class="tool-note">No output</div>
-          )}
+          {/* Agents leave out the output of a command that printed nothing, or send it empty. */}
+          {!t.output && t.status === 'done' && command && <div class="tool-note">No output</div>}
           {!t.detail && t.output === undefined && t.input !== undefined && <Json value={t.input} />}
-          {!t.detail && t.output !== undefined && t.input !== undefined && (
+          {t.input !== undefined && (t.detail ? !detailShowsInput(t) : t.output !== undefined) && (
             <details class="tool-input">
               <summary>Input</summary>
               <Json value={t.input} />
@@ -642,6 +992,10 @@ export function ToolGroup({
   const running = tools.some((t) => t.status === 'running');
   const collapsible = items.length >= 4;
   const [expanded, setExpanded] = useState(false);
+  useReveal(
+    (m) => ids.includes(m.top) || ids.includes(m.id),
+    () => setExpanded(true),
+  );
   const visible = collapsible && !expanded ? items.slice(-2) : items;
   // Every call drawn by a mod: no card around them, each mod draws its own.
   const bare = !collapsible && tools.length === items.length && tools.every((t) => rendererOf(t.name));
@@ -680,7 +1034,7 @@ export function TodoCard({ item }: { item: Signal<ChatItem> }): JSX.Element | nu
   const todos = t.detail.todos;
   const done = todos.filter((x) => x.status === 'completed').length;
   return (
-    <div class="todo-card" data-testid="chat-item-todo">
+    <div class="todo-card" data-testid="chat-item-todo" data-item={t.id}>
       <div class="todo-head">
         <Icon name="list" size={16} stroke={2.1} />
         <span>Plan</span>
@@ -694,34 +1048,69 @@ export function TodoCard({ item }: { item: Signal<ChatItem> }): JSX.Element | nu
   );
 }
 
-/** One thing a sub-agent did or said, inside its card. */
+/** One thing a sub-agent said or thought, or a sub-agent of its own, inside its view. */
 function TaskChild({ chat, id }: { chat: ChatState; id: string }): JSX.Element | null {
   const s = chat.items.get(id);
   if (!s) return null;
   const item = s.value;
-  if (item.kind === 'tool') {
-    // A sub-agent's own sub-agent: a card of its own, with what it did inside.
-    return item.name === 'Task' ? (
-      <TaskCard chat={chat} item={s} />
-    ) : (
-      <ToolRow item={s} nested sessionId={chat.sessionId} />
-    );
-  }
+  // A sub-agent's own sub-agent: a card of its own, with what it did inside.
+  if (item.kind === 'tool') return <TaskCard chat={chat} item={s} />;
   if (item.kind === 'text') {
-    return item.text.trim() === '' ? null : (
-      <div class="task-say" data-testid="task-say">
-        <Markdown text={item.text} />
+    const said = item.text.trim() !== '';
+    return !said && !item.images?.length ? null : (
+      <div class="task-say" data-testid="task-say" data-item={id}>
+        {said && <Markdown text={item.text} />}
+        {item.images?.length ? <Thumbs pics={picsOf(chat.sessionId, item.images)} variant="inline" /> : null}
       </div>
     );
   }
-  if (item.kind === 'thinking') {
-    return (
-      <div class="task-thought" data-testid="task-thought">
-        {item.text}
-      </div>
-    );
-  }
+  // Folded, as in the chat: a sub-agent that thinks a lot is not a wall of it.
+  if (item.kind === 'thinking') return <ThinkingBlock item={s} testid="task-thought" />;
   return null;
+}
+
+/** A sub-agent's steps in order, consecutive tool calls in one group as in the chat (sub-agents stand alone). */
+function runsOf(chat: ChatState, ids: string[]): Array<string | string[]> {
+  const out: Array<string | string[]> = [];
+  let run: string[] | null = null;
+  for (const id of ids) {
+    // What an item is never changes: no need to follow it.
+    const item = chat.items.get(id)?.peek();
+    if (item?.kind === 'tool' && item.name !== 'Task') {
+      if (!run) {
+        run = [];
+        out.push(run);
+      }
+      run.push(id);
+    } else {
+      run = null;
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+/** What a sub-agent was asked: its prompt (Claude Code, Grok Build) or its task (others). */
+function briefOf(input: unknown): string {
+  const brief = isRecord(input) ? (input.prompt ?? input.task) : undefined;
+  return typeof brief === 'string' ? brief : '';
+}
+
+/** What a call that starts a sub-agent in the background answers at once: not its report. */
+const LAUNCHED = /^(?:Async agent launched|Subagent started in background)/;
+
+/**
+ * A finished sub-agent's report: what its call returned, or (when that is empty, or only says
+ * it was started in the background) the last thing it said.
+ */
+function reportOf(chat: ChatState, t: ToolItem, kids: string[]): string {
+  const out = (t.output ?? '').trim();
+  if (out !== '' && !LAUNCHED.test(out)) return out;
+  for (let i = kids.length - 1; i >= 0; i--) {
+    const k = chat.items.get(kids[i] ?? '')?.value;
+    if (k?.kind === 'text' && k.text.trim() !== '') return k.text.trim();
+  }
+  return '';
 }
 
 /** What a sub-agent is doing right now, and how far it is ("Running ls · 3 steps"). */
@@ -757,7 +1146,7 @@ export function TaskCard({
   const running = t.status === 'running';
   const { doing, steps } = taskProgress(chat, t);
   // The report is the sub-agent's last message: shown once, as the report.
-  const report = running ? '' : (t.output ?? '').trim();
+  const report = running ? '' : reportOf(chat, t, kids);
   if (!full) {
     const status = running
       ? [doing || 'Starting', steps > 0 ? stepsText(steps) : ''].filter(Boolean).join(' · ')
@@ -767,7 +1156,12 @@ export function TaskCard({
           ? 'Stopped'
           : `Done · ${stepsText(steps)}`;
     return (
-      <div class={`task-card compact st-${t.status}`} data-testid="chat-item-task" data-status={t.status}>
+      <div
+        class={`task-card compact st-${t.status}`}
+        data-testid="chat-item-task"
+        data-status={t.status}
+        data-item={t.id}
+      >
         <button
           type="button"
           class="task-head"
@@ -795,13 +1189,18 @@ export function TaskCard({
       </div>
     );
   }
-  const prompt = t.input && typeof t.input === 'object' && 'prompt' in t.input ? String(t.input.prompt) : '';
+  const prompt = briefOf(t.input);
   const shown = kids.filter((id) => {
     const k = chat.items.get(id)?.value;
     return !(report !== '' && k?.kind === 'text' && k.text.trim() === report);
   });
   return (
-    <div class={`task-full st-${t.status}`} data-testid="chat-item-task" data-status={t.status}>
+    <div
+      class={`task-full st-${t.status}`}
+      data-testid="chat-item-task"
+      data-status={t.status}
+      data-item={t.id}
+    >
       <div class="task-status-line">
         {running ? <Spinner size={13} /> : <StatusMark t={t} />}
         <span data-testid="task-status">
@@ -812,9 +1211,13 @@ export function TaskCard({
       {prompt && <div class="task-prompt">{prompt}</div>}
       {shown.length > 0 && (
         <div class="task-children">
-          {shown.map((id) => (
-            <TaskChild key={id} chat={chat} id={id} />
-          ))}
+          {runsOf(chat, shown).map((r) =>
+            typeof r === 'string' ? (
+              <TaskChild key={r} chat={chat} id={r} />
+            ) : (
+              <ToolGroup key={`g:${r[0] ?? ''}`} chat={chat} ids={r} />
+            ),
+          )}
         </div>
       )}
       {report !== '' && (

@@ -1,4 +1,4 @@
-/** ANSI SGR -> escaped HTML spans. Other control sequences are dropped. */
+/** ANSI terminal output -> escaped HTML spans (SGR styles, carriage-return redraws). Other control sequences are dropped. */
 
 export function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) =>
@@ -82,30 +82,101 @@ function open(s: Style): string {
   return css.length ? `<span style="${css.join(';')}">` : '';
 }
 
-// CSI ... final byte, OSC ... BEL/ST, and single-char escapes.
+// CSI ... final byte, OSC ... BEL/ST, single-char escapes, and a carriage return.
 // oxlint-disable-next-line no-control-regex -- matching ANSI escapes requires the ESC control character
-const SEQ = /\x1b\[([0-9;?]*)([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|\r(?!\n)/g;
+const SEQ = /\x1b\[([0-9;?]*)([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|\r/g;
 
-export function ansiToHtml(input: string): string {
+/** The style carried from one line to the next, and its opening tag. */
+interface Pen {
+  style: Style;
+  tag: string;
+}
+
+type Wrap = (text: string, tag: string) => string;
+
+const asHtml: Wrap = (text, tag) =>
+  !text ? '' : tag ? `${tag}${escapeHtml(text)}</span>` : escapeHtml(text);
+const asText: Wrap = (text) => text;
+
+function sgr(pen: Pen, params: string | undefined): void {
+  pen.style = applySgr(
+    pen.style,
+    (params ?? '').split(';').map((x) => (x === '' ? 0 : Number(x))),
+  );
+  pen.tag = open(pen.style);
+}
+
+/** A line without a carriage return: its text in order, styles applied. */
+function plainLine(line: string, pen: Pen, wrap: Wrap): string {
   let out = '';
-  let style: Style = {};
-  let openTag = '';
   let last = 0;
-  const flush = (text: string): void => {
-    if (!text) return;
-    out += openTag ? `${openTag}${escapeHtml(text)}</span>` : escapeHtml(text);
-  };
-  for (const m of input.matchAll(SEQ)) {
-    flush(input.slice(last, m.index));
+  for (const m of line.matchAll(SEQ)) {
+    out += wrap(line.slice(last, m.index), pen.tag);
     last = m.index + m[0].length;
-    if (m[2] === 'm') {
-      const params = (m[1] ?? '').split(';').map((x) => (x === '' ? 0 : Number(x)));
-      style = applySgr(style, params);
-      openTag = open(style);
-    }
+    if (m[2] === 'm') sgr(pen, m[1]);
   }
-  flush(input.slice(last));
-  return out;
+  return out + wrap(line.slice(last), pen.tag);
+}
+
+/**
+ * A line a progress bar redraws: `\r` goes back to its start and what follows writes over
+ * what was there, as a terminal shows it (with erase-in-line and cursor moves along it).
+ */
+function redrawnLine(line: string, pen: Pen, wrap: Wrap): string {
+  const cells: Array<{ ch: string; tag: string } | undefined> = [];
+  let col = 0;
+  const put = (text: string): void => {
+    for (const ch of text) cells[col++] = { ch, tag: pen.tag };
+  };
+  let last = 0;
+  for (const m of line.matchAll(SEQ)) {
+    put(line.slice(last, m.index));
+    last = m.index + m[0].length;
+    const n = Number(m[1]) || 1;
+    if (m[0] === '\r') col = 0;
+    else if (m[2] === 'm') sgr(pen, m[1]);
+    else if (m[2] === 'K') {
+      // To the end of the line, to its start, or all of it.
+      if (m[1] === '1') for (let i = 0; i <= col && i < cells.length; i++) cells[i] = undefined;
+      else if (m[1] === '2') cells.length = 0;
+      else cells.length = Math.min(cells.length, col);
+    } else if (m[2] === 'G') col = n - 1;
+    else if (m[2] === 'C') col += n;
+    else if (m[2] === 'D') col = Math.max(0, col - n);
+  }
+  put(line.slice(last));
+  let out = '';
+  let run = '';
+  let runTag = '';
+  for (let i = 0; i < cells.length; i++) {
+    const c = cells[i] ?? { ch: ' ', tag: '' };
+    if (c.tag !== runTag) {
+      out += wrap(run, runTag);
+      run = '';
+      runTag = c.tag;
+    }
+    run += c.ch;
+  }
+  return out + wrap(run, runTag);
+}
+
+function render(input: string, wrap: Wrap): string[] {
+  const pen: Pen = { style: {}, tag: '' };
+  const lines = input.includes('\r') ? input.replace(/\r+\n/g, '\n').split('\n') : input.split('\n');
+  return lines.map((line) => (line.includes('\r') ? redrawnLine : plainLine)(line, pen, wrap));
+}
+
+/**
+ * Terminal output as HTML, one string per line (each closes its own spans, so lines can be
+ * cut from either end). Colors and styles become spans; a carriage return redraws its line.
+ */
+export function ansiLines(input: string): string[] {
+  return render(input, asHtml);
+}
+
+/** Terminal output as the plain text it shows: escapes dropped, redrawn lines as they end up. */
+export function ansiText(input: string): string {
+  return render(input, asText).join('\n');
 }
 
 export const hasAnsi = (s: string): boolean => s.includes('\x1b[');
