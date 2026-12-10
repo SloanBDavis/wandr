@@ -13,6 +13,8 @@
   struct MacShellView: View {
     @Environment(AppModel.self) private var model
     @State private var pairingPhone = false
+    /// The page's zoom (View > Zoom In): the strip it leaves empty at the top grows with it.
+    @AppStorage(WebShell.zoomKey) private var pageZoom: Double = 1
 
     var body: some View {
       Group {
@@ -28,7 +30,8 @@
       // Pinned to the window's top edge: left to the safe area it would sit below the
       // (hidden) title bar instead, over the page's top buttons, and take their clicks.
       .overlay(alignment: .top) {
-        WindowDragStrip().frame(height: WebShell.dragStripHeight).ignoresSafeArea()
+        WindowDragStrip().frame(height: WebShell.dragStripHeight * CGFloat(pageZoom > 0 ? pageZoom : 1))
+          .ignoresSafeArea()
       }
       .overlay { UpdateProgress() }
       .sheet(isPresented: $pairingPhone) { PairPhoneView() }
@@ -41,8 +44,11 @@
     static let pairPhone = Notification.Name("pc.pairPhone")
     /// The menu's "Reload".
     static let shellReload = Notification.Name("pc.shellReload")
-    /// A menu item for one of the page's commands; the object is its name ("rename").
+    /// A menu item for one of the page's commands; the object is its name ("rename"), the
+    /// user info's "key" whether it ran for its key equivalent.
     static let shellCommand = Notification.Name("pc.shellCommand")
+    /// View > Zoom In, Zoom Out, Actual Size; the object is "in", "out" or "reset".
+    static let shellZoom = Notification.Name("pc.shellZoom")
   }
 
   struct WebShell: NSViewRepresentable {
@@ -54,6 +60,10 @@
     var stateDir: URL?
 
     static let dragStripHeight: CGFloat = 28
+
+    /// The page's zoom, kept for next time (UserDefaults), and the steps it takes.
+    static let zoomKey = "pc.pageZoom"
+    static let zoomLevels: [CGFloat] = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2]
 
     func makeCoordinator() -> Coordinator {
       Coordinator(base: creds.baseURL, local: canPair ? stateDir : nil, deviceId: creds.deviceId)
@@ -72,7 +82,11 @@
       web.navigationDelegate = context.coordinator
       web.uiDelegate = context.coordinator
       web.allowsBackForwardNavigationGestures = false
+      // No pinch to magnify (it would scale the page as a picture); the menu's Zoom In and Out
+      // lay it out again at another size instead (`pageZoom`), as Safari's do.
       web.allowsMagnification = false
+      let zoom = UserDefaults.standard.double(forKey: Self.zoomKey)
+      if zoom > 0 { web.pageZoom = CGFloat(zoom) }
       web.underPageBackgroundColor = .windowBackgroundColor
       #if DEBUG
         web.isInspectable = true
@@ -171,11 +185,19 @@
         observers.append(
           center.addObserver(forName: .shellCommand, object: nil, queue: .main) { [weak self] note in
             guard let name = note.object as? String, name.allSatisfy({ $0.isLetter }) else { return }
+            // Run for its key: the page leaves a key that is text in a text field to the field.
+            let byKey = (note.userInfo?["key"] as? Bool) == true
             // A page from an older wandr has no commands: New Chat still goes to its new-chat screen.
             let fallback = name == "newChat" ? "location.hash = '#/';" : ""
             MainActor.assumeIsolated {
-              self?.run("if (window.wandrCommand) window.wandrCommand('\(name)'); else { \(fallback) }")
+              self?.run(
+                "if (window.wandrCommand) window.wandrCommand('\(name)', { key: \(byKey) }); else { \(fallback) }")
             }
+          })
+        observers.append(
+          center.addObserver(forName: .shellZoom, object: nil, queue: .main) { [weak self] note in
+            guard let step = note.object as? String else { return }
+            MainActor.assumeIsolated { self?.zoom(step) }
           })
       }
 
@@ -188,6 +210,22 @@
 
       private func run(_ js: String) {
         web?.evaluateJavaScript(js, completionHandler: nil)
+      }
+
+      /// One step bigger or smaller, or back to actual size; kept for next time. The browser
+      /// panels' views follow (BrowserViews.swift scales the page's rects by `pageZoom`).
+      private func zoom(_ step: String) {
+        guard let web else { return }
+        let levels = WebShell.zoomLevels
+        let now = web.pageZoom
+        let next: CGFloat
+        switch step {
+        case "in": next = levels.first(where: { $0 > now + 0.001 }) ?? levels[levels.count - 1]
+        case "out": next = levels.last(where: { $0 < now - 0.001 }) ?? levels[0]
+        default: next = 1
+        }
+        web.pageZoom = next
+        UserDefaults.standard.set(Double(next), forKey: WebShell.zoomKey)
       }
 
       /// The menu's Reload (⌘R): with a browser panel focused, that page's; else the app's page.
@@ -357,6 +395,9 @@
           await updater.setChannel(channel)
           updater.alert = nil
           return (Self.update(updater), nil)
+        case "openFile":
+          guard local != nil else { return (nil, "wandr does not run on this Mac") }
+          return Self.openDocument(body["path"] as? String)
         case "openAtLogin":
           return (LoginItem.shared.enabled, nil)
         case "setOpenAtLogin":
@@ -370,6 +411,22 @@
           if type.hasPrefix("browser."), let browsers { return await browsers.handle(type, body) }
           return (nil, "unknown request \(type)")
         }
+      }
+
+      /// A file a chat links to (a plan, notes), in the app that opens its kind: on this Mac,
+      /// whose wandr the chat runs on. Text documents only, links followed first: a link in a
+      /// chat never starts a program, a script or an app.
+      static func openDocument(_ path: String?) -> (Any?, String?) {
+        guard let path, path.hasPrefix("/") else { return (nil, "no such file") }
+        let url = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
+        guard ["md", "markdown", "txt"].contains(url.pathExtension.lowercased()) else {
+          return (nil, "not a document")
+        }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+          return (nil, "no such file")
+        }
+        return (NSWorkspace.shared.open(url), nil)
       }
 
       /// The app's version and where its updates are, for the page.
