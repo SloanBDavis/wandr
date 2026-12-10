@@ -43,6 +43,8 @@ export interface ModRegistrar {
   command(command: ModCommand): void;
   /** A function for the mod's web code. Throws when the name is taken (in this mod). */
   rpc(name: string, handler: ModRpc): void;
+  /** An event for the mod's web code on every device that listens: `data` as JSON text, if any. */
+  emit(name: string, json: string | undefined): void;
   /** The mod's code threw in something wandr called (a harness's callback): counted on the mod. */
   fault(what: string, err: unknown): void;
 }

@@ -992,7 +992,8 @@ export class DemoTransport implements Transport {
         this.fail(msg.id, 'The demo computer has no mods');
         return;
       case 'mods.fault':
-        // No mods, so nothing of theirs to report.
+      case 'mods.listen':
+        // No mods, so nothing of theirs to report or hear.
         return;
       case 'file.read':
         // The simulated computer has no files on disk.

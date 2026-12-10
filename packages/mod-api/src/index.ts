@@ -74,6 +74,14 @@ export interface Wandr {
    * longer than 30 seconds, fails the call with its message.
    */
   rpc<A = unknown, R = unknown>(name: string, handler: RpcHandler<A, R>): void;
+  /**
+   * API 1.2. Sends an event to the mod's web code, on every device where it listens
+   * (`WandrWeb.on`): news it did not ask for (a file changed, a job finished). `name`
+   * is letters, digits, ".", ":", "_" or "-" (64 at most); `data` is JSON, 64 KB at
+   * most. Throws when either is not. Devices not connected then miss it: an event is
+   * news, not state (keep state where `rpc` can read it).
+   */
+  emit(name: string, data?: unknown): void;
 }
 
 /** A function for the mod's web code (`Wandr.rpc`). */
@@ -650,6 +658,14 @@ export interface WandrWeb {
    * result are JSON. Rejects with its error, when it is not there, or after 30 s.
    */
   readonly call: <R = unknown>(name: string, args?: unknown) => Promise<R>;
+  /**
+   * API 1.2. Calls `handler` with the data of each event named `name` that this mod's
+   * daemon code sends (`Wandr.emit`) while the app is connected. Returns a function
+   * that stops it; it stops by itself when the mod stops on this device. What the
+   * handler throws is the mod's error.
+   */
+  // oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the data's type, as the mod says it is (like `call`'s)
+  readonly on: <D = unknown>(name: string, handler: (data: D) => void) => () => void;
 }
 
 export interface Device {

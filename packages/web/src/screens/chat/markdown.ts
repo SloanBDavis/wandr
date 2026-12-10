@@ -15,12 +15,18 @@ import { pageFrame, pageLang, type PageLang } from './page';
 
 const marked = new Marked({ gfm: true, breaks: false });
 
-/** `file:///…/implementation_plan.md` (a `#L1` part dropped) -> its path; else undefined. */
+/**
+ * A link to a document on the computer -> its path; else undefined. `file:///…/plan.md`,
+ * or a path with no scheme: absolute, `~/…`, or relative to the chat's folder
+ * (`docs/plan.md`). A `#L1` part is dropped. Markdown, and text (which the Mac app opens).
+ */
 function documentPath(href: string): string | undefined {
-  if (!/^file:\/\//i.test(href)) return undefined;
   try {
-    const path = decodeURIComponent(new URL(href).pathname);
-    return /\.(?:md|markdown)$/i.test(path) ? path : undefined;
+    let path: string;
+    if (/^file:\/\//i.test(href)) path = decodeURIComponent(new URL(href).pathname);
+    else if (href === '' || href.startsWith('#') || /^[a-z][a-z0-9+.-]*:/i.test(href)) return undefined;
+    else path = decodeURIComponent(href.replace(/[?#].*$/, ''));
+    return /\.(?:md|markdown|txt)$/i.test(path) ? path : undefined;
   } catch {
     return undefined;
   }
@@ -239,7 +245,7 @@ marked.use({
     link({ href, title, tokens }: Tokens.Link): string {
       const inner = this.parser.parseInline(tokens);
       // A Markdown file on the computer (a plan the agent wrote): opens the document, when
-      // the chat has it (md.tsx). Other local files stay text.
+      // the app can read it (md.tsx, documents.tsx). Other local files stay text.
       const doc = documentPath(href);
       if (doc !== undefined) return `<a href="#" class="doc-link" data-doc="${escapeHtml(doc)}">${inner}</a>`;
       if (!/^(https?:|mailto:)/i.test(href)) return inner;

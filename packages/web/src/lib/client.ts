@@ -67,6 +67,8 @@ const NOW_OR_NEVER: ReadonlySet<ClientMessage['t']> = new Set([
   'chat.interrupt',
   'chat.unqueue',
   'chat.sendQueued',
+  // Sent again after each `ready` (Client.listenMods).
+  'mods.listen',
 ]);
 
 let counter = 0;
@@ -90,6 +92,10 @@ class Client {
   private readonly decisions = new Map<string, Decision>();
   private inbox: Batched[] = [];
   private flushScheduled = false;
+  /** The mods whose events this device takes (`mods.listen`): those whose web code listens. */
+  private modsHeard: readonly string[] = [];
+  /** Where a mod's event goes (lib/mod-runtime.ts). */
+  modEvent: ((mod: string, name: string, data: unknown) => void) | undefined;
 
   start(transport: Transport): void {
     this.stop();
@@ -175,6 +181,14 @@ class Client {
       this.rpcs.set(id, pending);
       this.send({ ...req, id });
     });
+  }
+
+  /** Takes the events of these mods from now on (and after each reconnect), and no others. */
+  listenMods(mods: readonly string[]): void {
+    const next = mods.toSorted();
+    if (next.join('\n') === this.modsHeard.join('\n')) return;
+    this.modsHeard = next;
+    this.send({ t: 'mods.listen', mods: [...next] });
   }
 
   /** Ref-counted; returns the unsubscribe function. */
@@ -286,8 +300,12 @@ class Client {
         if (!document.hidden) for (const id of this.subs.keys()) this.sendSub(id);
         for (const msg of out) this.send(msg);
         for (const d of this.decisions.values()) this.transport?.send(d);
+        if (this.modsHeard.length > 0) this.send({ t: 'mods.listen', mods: [...this.modsHeard] });
         return;
       }
+      case 'mods.event':
+        this.modEvent?.(m.mod, m.name, m.data);
+        return;
       case 'res': {
         const p = this.rpcs.get(m.id);
         if (!p) return;

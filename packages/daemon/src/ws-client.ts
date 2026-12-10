@@ -15,7 +15,7 @@ import {
 import type { DeviceRecord, DeviceStore } from './auth/devices.ts';
 import { connectCursor, cursorStatus, disconnectCursor } from './cursor/hooks.ts';
 import { listDirectory } from './fs-list.ts';
-import { readPage } from './fs-read.ts';
+import { readChatFile } from './fs-read.ts';
 import { commit, createPr, currentPr, GhUnavailable, push as pushBranch } from './git/actions.ts';
 import { diffWorktree } from './git/diff.ts';
 import { cleanDraft, commitPrompt, defaultBase, prPrompt } from './git/drafts.ts';
@@ -41,6 +41,8 @@ import { parseClientFrame, parsePushSubscription } from './validate.ts';
 export const SESSIONS_TOPIC = 'sessions';
 /** Like SESSIONS_TOPIC, with `sessions.update` instead of whole lists (`hello.sessionUpdates`). */
 export const SESSION_UPDATES_TOPIC = 'session-updates';
+/** A mod's events for its web code (`mods.event`): the connections that listen to it (`mods.listen`). */
+export const modEventsTopic = (mod: string): string => `mod-events:${mod}`;
 const HELLO_TIMEOUT_MS = 5000;
 const PREAUTH_MAX_FRAME = 4096;
 /** Above this many buffered bytes, session events are skipped and resynced on drain. */
@@ -121,6 +123,8 @@ export class Connection implements Subscriber {
   private closed = false;
   /** It takes `sessions.update` after the first list (`hello.sessionUpdates`). */
   private sessionUpdates = false;
+  /** The mods whose events it takes (`mods.listen`). */
+  private modsHeard = new Set<string>();
   /** This client's connections to linked computers, for their sessions (machines/hub.ts). */
   private readonly tunnels: Tunnels;
 
@@ -474,7 +478,7 @@ export class Connection implements Subscriber {
         this.rpc(msg.id, () => listDirectory(msg.path));
         return;
       case 'file.read':
-        this.rpc(msg.id, () => readPage(this.sessionCwd(msg.sessionId), msg.path));
+        this.rpc(msg.id, () => readChatFile(this.sessionCwd(msg.sessionId), msg.path));
         return;
       case 'git.status':
         this.rpc(msg.id, async () => {
@@ -609,6 +613,13 @@ export class Connection implements Subscriber {
       case 'mods.fault':
         this.ctx.mods.webFault(msg.mod, msg.what, msg.error);
         return;
+      case 'mods.listen': {
+        const next = new Set(msg.mods);
+        for (const id of this.modsHeard) if (!next.has(id)) this.ws.unsubscribe(modEventsTopic(id));
+        for (const id of next) if (!this.modsHeard.has(id)) this.ws.subscribe(modEventsTopic(id));
+        this.modsHeard = next;
+        return;
+      }
       case 'machines.link':
         this.rpc(msg.id, () => this.ctx.hub.add(msg.url));
         return;

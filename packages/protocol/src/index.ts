@@ -751,10 +751,11 @@ export type ClientMessage =
   /** Opens a pull request for the branch checked out, pushing it first. Result: GitPr */
   | { t: 'git.createPr'; id: string; sessionId: string; title: string; body: string; draft?: boolean }
   /**
-   * A web page the chat's agent wrote (`.html`, `.htm`, `.svg`), as it is on disk now, to
-   * preview it. `path` is absolute, `~/…`, or relative to the chat's folder; only files
-   * inside the chat's folder or its repository are read (symlinks resolved), up to 2 MB.
-   * Result: FileText
+   * A web page the chat's agent wrote (`.html`, `.htm`, `.svg`), to preview it, or a
+   * Markdown file (`.md`, `.markdown`), to show it as a document: as it is on disk now.
+   * `path` is absolute, `~/…`, or relative to the chat's folder; only files inside the
+   * chat's folder or its repository are read (symlinks resolved, the type told by the
+   * real file's name), up to 2 MB. Result: FileText
    */
   | { t: 'file.read'; id: string; sessionId: string; path: string }
   /**
@@ -828,6 +829,12 @@ export type ClientMessage =
    * computer counts it on the mod (`ModInfo.errors`, `lastError`). No answer.
    */
   | { t: 'mods.fault'; mod: string; what: string; error: string }
+  /**
+   * The mods whose events (`mods.event`) this connection takes: those whose web code
+   * listens on this device (`wandr.on`). Replaces the list sent before; `[]` takes none.
+   * Sent again after each `ready`. No answer.
+   */
+  | { t: 'mods.listen'; mods: string[] }
   // --- subscriptions
   | { t: 'sub'; sessionId: string; afterSeq?: number }
   | { t: 'unsub'; sessionId: string }
@@ -1184,6 +1191,12 @@ export type ServerMessage =
   | { t: 'sessions.update'; upsert?: SessionInfo[]; remove?: string[] }
   /** The computer's mods changed (switched, added, removed, failing): `HostInfo.mods` as it is now. */
   | { t: 'mods'; mods: ModInfo[] }
+  /**
+   * A mod's daemon code sent its web code an event (`wandr.emit`), to the connections
+   * that listen to the mod (`mods.listen`). `data` is JSON (64 KB at most), absent when
+   * none was given.
+   */
+  | { t: 'mods.event'; mod: string; name: string; data?: unknown }
   // --- chat
   | { t: 'chat.snapshot'; sessionId: string; seq: number; items: ChatItem[] }
   | { t: 'chat.item'; sessionId: string; seq: number; item: ChatItem }

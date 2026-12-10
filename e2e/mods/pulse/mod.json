@@ -1,0 +1,9 @@
+{
+  "id": "pulse",
+  "name": "Pulse",
+  "version": "1.0.0",
+  "description": "The computer tells every device that listens when it is pulsed.",
+  "api": "^1.2",
+  "daemon": "daemon.ts",
+  "web": "web.tsx"
+}

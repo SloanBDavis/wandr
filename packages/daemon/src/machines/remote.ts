@@ -186,8 +186,9 @@ export class RemoteMachine {
         this.events.error?.(msg);
         return;
       case 'pong':
-      // Its mods are its own: they change nothing on this computer.
+      // Its mods are its own: they change nothing on this computer (and it listens to none).
       case 'mods':
+      case 'mods.event':
       // Not asked for (`hello` without sessionUpdates): its whole list comes each time.
       case 'sessions.update':
         return;
