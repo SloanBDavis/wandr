@@ -66,6 +66,15 @@ jobs:
           for try in 1 2 3; do
             timeout --kill-after=15 300 bunx playwright install --with-deps chromium webkit && exit 0
             echo "::warning::installing the browsers stopped (try $try of 3)"
+            # A stopped try can leave apt-get behind (sudo runs it outside timeout's reach),
+            # holding dpkg's lock: the next try would fail at once. Clear it first.
+            sudo pkill -9 -x apt-get || true
+            sudo pkill -9 -x dpkg || true
+            for wait in $(seq 1 30); do
+              sudo fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock >/dev/null 2>&1 || break
+              sleep 2
+            done
+            sudo dpkg --configure -a || true
           done
           exit 1
       - name: Install browser system dependencies
@@ -75,6 +84,15 @@ jobs:
           for try in 1 2 3; do
             timeout --kill-after=15 300 bunx playwright install-deps chromium webkit && exit 0
             echo "::warning::installing the browsers' system packages stopped (try $try of 3)"
+            # A stopped try can leave apt-get behind (sudo runs it outside timeout's reach),
+            # holding dpkg's lock: the next try would fail at once. Clear it first.
+            sudo pkill -9 -x apt-get || true
+            sudo pkill -9 -x dpkg || true
+            for wait in $(seq 1 30); do
+              sudo fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock >/dev/null 2>&1 || break
+              sleep 2
+            done
+            sudo dpkg --configure -a || true
           done
           exit 1
       - run: bun run e2e
