@@ -13,8 +13,6 @@
   struct MacShellView: View {
     @Environment(AppModel.self) private var model
     @State private var pairingPhone = false
-    /// The page's zoom (View > Zoom In): the strip it leaves empty at the top grows with it.
-    @AppStorage(WebShell.zoomKey) private var pageZoom: Double = 1
 
     var body: some View {
       Group {
@@ -25,14 +23,6 @@
         }
       }
       .ignoresSafeArea()
-      // The window has no title bar: this strip at the top moves it, and the
-      // page leaves it empty (html.mac-app in the web app's styles).
-      // Pinned to the window's top edge: left to the safe area it would sit below the
-      // (hidden) title bar instead, over the page's top buttons, and take their clicks.
-      .overlay(alignment: .top) {
-        WindowDragStrip().frame(height: WebShell.dragStripHeight * CGFloat(pageZoom > 0 ? pageZoom : 1))
-          .ignoresSafeArea()
-      }
       .overlay { UpdateProgress() }
       .sheet(isPresented: $pairingPhone) { PairPhoneView() }
       .onReceive(NotificationCenter.default.publisher(for: .pairPhone)) { _ in pairingPhone = true }
@@ -85,6 +75,8 @@
     /// Where this Mac's wandr keeps its state (its control endpoint), when `canPair`.
     var stateDir: URL?
 
+    /// The strip that moves the window (BrowserViews.swift `ShellView`), when the page's top
+    /// row does not have the window's buttons in it: the page leaves it empty (`html.mac-app`).
     static let dragStripHeight: CGFloat = 28
 
     /// The page's zoom, kept for next time (UserDefaults), and the steps it takes.
@@ -159,6 +151,9 @@
       ]
       let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("null".utf8)
       let json = String(data: data, encoding: .utf8) ?? "null"
+      // Room for the window's buttons in the page's top row, until the page is told (ShellView.tellPage).
+      let zoom = UserDefaults.standard.double(forKey: zoomKey)
+      let lights = Int((76 / (zoom > 0 ? zoom : 1)).rounded())
       return """
         (function () {
           try {
@@ -169,8 +164,11 @@
           } catch (e) {}
           window.__wandrShell = 'mac';
           window.__wandrLocal = \(local);
-          window.wandrNative = { browser: 1, notifications: 1 };
-          var mark = function () { document.documentElement.classList.add('mac-app'); };
+          window.wandrNative = { browser: 1, notifications: 1, titlebar: 1 };
+          var mark = function () {
+            document.documentElement.classList.add('mac-app');
+            document.documentElement.style.setProperty('--mac-lights', '\(lights)px');
+          };
           if (document.documentElement) mark();
           else new MutationObserver(function (_, o) {
             if (!document.documentElement) return;
@@ -272,7 +270,11 @@
         }
         web.pageZoom = next
         UserDefaults.standard.set(Double(next), forKey: WebShell.zoomKey)
+        shell?.zoomChanged()
       }
+
+      /// The view the page is in, with the strip that moves the window.
+      private var shell: ShellView? { web?.superview as? ShellView }
 
       /// The menu's Reload (⌘R): with a browser panel focused, that page's; else the app's page.
       /// The page answers whether it took it; one that does not answer soon (an older page,
@@ -335,6 +337,15 @@
         browsers?.removeAll()
       }
 
+      func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        // A new page: its top row is its own to say (an older wandr's page has none).
+        shell?.titlebar = nil
+      }
+
+      func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        shell?.tellPage()
+      }
+
       func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         // A download turns its navigation into one: nothing failed.
         if (error as NSError).code == 102 /* WebKitErrorFrameLoadInterruptedByPolicyChange */ { return }
@@ -379,7 +390,8 @@
       /// `setUpdateChannel`),
       /// opening the app at login (`openAtLogin`, `setOpenAtLogin`), the app's notifications
       /// (`notifications`, `setNotifications`, and `shownSessions`: the chats on screen, which
-      /// need none), and the browser panels' web views (`browser.*`, BrowserViews.swift).
+      /// need none), the page's top row with the window's buttons in it (`titlebar`), and the
+      /// browser panels' web views (`browser.*`, BrowserViews.swift).
       func userContentController(
         _ controller: WKUserContentController, didReceive message: WKScriptMessage
       ) async -> (Any?, String?) {
@@ -392,6 +404,15 @@
         }
         let updater = Updater.shared
         switch type {
+        case "titlebar":
+          // The page's top row, with the window's buttons in it (packages/web/src/lib/titlebar.ts).
+          let height = (body["height"] as? Double) ?? 0
+          let drag = ((body["drag"] as? [[Double]]) ?? []).compactMap { span -> ClosedRange<CGFloat>? in
+            guard span.count == 2, span[0].isFinite, span[1].isFinite, span[0] <= span[1] else { return nil }
+            return CGFloat(span[0])...CGFloat(span[1])
+          }
+          shell?.titlebar = height > 0 && height.isFinite ? (min(CGFloat(height), 80), drag) : nil
+          return (true, nil)
         case "pairPhone":
           guard local != nil else { return (nil, "wandr does not run on this Mac") }
           NotificationCenter.default.post(name: .pairPhone, object: nil)
@@ -572,23 +593,4 @@
     }
   }
 
-  /// The top of the window, where a title bar would be: drag it to move the
-  /// window, double-click to zoom. The web view under it would otherwise take
-  /// every click.
-  struct WindowDragStrip: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView { Strip() }
-    func updateNSView(_ view: NSView, context: Context) {}
-
-    final class Strip: NSView {
-      override var mouseDownCanMoveWindow: Bool { true }
-
-      override func mouseDown(with event: NSEvent) {
-        if event.clickCount == 2 {
-          window?.zoom(nil)
-        } else {
-          window?.performDrag(with: event)
-        }
-      }
-    }
-  }
 #endif

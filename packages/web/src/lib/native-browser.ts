@@ -33,9 +33,10 @@ declare global {
   interface Window {
     /**
      * What the Mac app can do natively (its boot script): `browser` is the browser views'
-     * version, `notifications` its own notifications' (lib/shell.ts).
+     * version, `notifications` its own notifications' (lib/shell.ts), `titlebar` its window
+     * buttons over the page's top row (lib/titlebar.ts).
      */
-    wandrNative?: { browser?: number; notifications?: number };
+    wandrNative?: { browser?: number; notifications?: number; titlebar?: number };
     /** The Mac app reports its browser views' events here. */
     wandrBrowserEvent?: (event: unknown) => void;
   }

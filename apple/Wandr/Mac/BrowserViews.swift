@@ -438,10 +438,27 @@
     }
   }
 
-  /// The window's content: the app's web view, with the browser views' layer over it.
+  /// The window's content: the app's web view, with the browser views' layer over it, and
+  /// over both the strip that moves the window, at the top, where a title bar would be.
   final class ShellView: NSView {
     let web: WKWebView
     let browsers: BrowserLayer
+    let strip = WindowDragStrip()
+
+    /// The page's top row, which has the window's buttons in it (packages/web/src/lib/titlebar.ts):
+    /// its height and the parts of it that move the window, in CSS px from the left. None (an
+    /// older page, or one at comfortable density): a strip of its own across the window,
+    /// which the page leaves empty, with the buttons where AppKit puts them.
+    var titlebar: (height: CGFloat, drag: [ClosedRange<CGFloat>])? {
+      didSet {
+        needsLayout = true
+        if (oldValue == nil) != (titlebar == nil) { tellPage() }
+      }
+    }
+
+    private var observers: [NSObjectProtocol] = []
+    /// The title bar's own height, before the buttons were moved.
+    private var barHeight: CGFloat?
 
     init(web: WKWebView, browsers: BrowserLayer) {
       self.web = web
@@ -449,21 +466,117 @@
       super.init(frame: .zero)
       addSubview(web)
       addSubview(browsers)
+      addSubview(strip)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not from a coder") }
 
+    private var zoom: CGFloat { web.pageZoom > 0 ? web.pageZoom : 1 }
+
     override func layout() {
       super.layout()
       web.frame = bounds
       browsers.frame = bounds
+      let height = (titlebar?.height ?? WebShell.dragStripHeight) * zoom
+      strip.frame = NSRect(x: 0, y: bounds.height - height, width: bounds.width, height: height)
+      strip.drag = titlebar.map { bar in bar.drag.map { ($0.lowerBound * zoom)...($0.upperBound * zoom) } }
+      placeWindowButtons()
+    }
+
+    /// The page was zoomed (View > Zoom In): its row is taller or shorter.
+    func zoomChanged() {
+      needsLayout = true
+      tellPage()
     }
 
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
       // The keyboard starts in the page, as it did when the page was the window's content.
       if let window, window.firstResponder === window { window.makeFirstResponder(web) }
+      observers.forEach(NotificationCenter.default.removeObserver)
+      observers = []
+      guard let window else { return }
+      // AppKit puts the buttons back where it keeps them when it lays the title bar out again.
+      let again: [NSNotification.Name] = [
+        NSWindow.didResizeNotification, NSWindow.didEndLiveResizeNotification, NSWindow.didBecomeKeyNotification,
+        NSWindow.didResignKeyNotification, NSWindow.didBecomeMainNotification, NSWindow.didChangeBackingPropertiesNotification,
+      ]
+      for name in again {
+        observers.append(
+          NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.placeWindowButtons() }
+          })
+      }
+      for name in [NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
+        observers.append(
+          NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+              self?.placeWindowButtons()
+              self?.tellPage()
+            }
+          })
+      }
+      placeWindowButtons()
+    }
+
+    /// The window's buttons in the middle of the page's top row (AppKit's title bar is shorter):
+    /// the title bar is made as tall as the row, and the buttons centred in it, as
+    /// apps with a toolbar have them. Without a row of the page's, AppKit's own place.
+    func placeWindowButtons() {
+      guard let window, !window.styleMask.contains(.fullScreen) else { return }
+      let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].compactMap {
+        window.standardWindowButton($0)
+      }
+      guard let first = buttons.first, let container = first.superview?.superview else { return }
+      let own = barHeight ?? container.frame.height
+      barHeight = own
+      let height = titlebar.map { max($0.height * zoom, first.frame.height + 4) } ?? own
+      var frame = container.frame
+      frame.size.height = height
+      frame.origin.y = window.frame.height - height
+      if frame != container.frame { container.frame = frame }
+      for button in buttons {
+        let y = ((height - button.frame.height) / 2).rounded()
+        if button.frame.minY != y { button.setFrameOrigin(NSPoint(x: button.frame.minX, y: y)) }
+      }
+    }
+
+    /// How much room the page leaves for the buttons at the left of its row, and whether the
+    /// window is in full screen (no buttons there): `--mac-lights` and `html.mac-fullscreen`.
+    func tellPage() {
+      guard let window else { return }
+      let full = window.styleMask.contains(.fullScreen)
+      let right = window.standardWindowButton(.zoomButton).map { $0.convert($0.bounds, to: nil).maxX } ?? 62
+      let lights = Int(((right + 14) / zoom).rounded())
+      web.evaluateJavaScript(
+        "(function (r) { r.style.setProperty('--mac-lights', '\(lights)px'); r.classList.toggle('mac-fullscreen', \(full)); })(document.documentElement);",
+        completionHandler: nil)
+    }
+  }
+
+  /// The top of the window, where a title bar would be: drag it to move the window,
+  /// double-click to zoom. The page under it would otherwise take every click. Over the
+  /// page's own top row, only its empty parts (`drag`): its buttons get their clicks.
+  final class WindowDragStrip: NSView {
+    /// The parts of the strip that move the window, in points from the left; none: all of it.
+    var drag: [ClosedRange<CGFloat>]?
+
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+      let p = convert(point, from: superview)
+      guard bounds.contains(p) else { return nil }
+      guard let drag else { return self }
+      return drag.contains { $0.contains(p.x) } ? self : nil
+    }
+
+    override func mouseDown(with event: NSEvent) {
+      if event.clickCount == 2 {
+        window?.zoom(nil)
+      } else {
+        window?.performDrag(with: event)
+      }
     }
   }
 

@@ -1138,6 +1138,29 @@ html.mac-app body {
   background: linear-gradient(to right, var(--bg-grouped) var(--sb-w, 0px), var(--bg) var(--sb-w, 0px));
 }
 
+/* A Mac app that puts its window's buttons in the page's top row (lib/titlebar.ts): no
+   strip above the page. The headers start at the window's top, and the first one leaves
+   room at its left for the buttons (--mac-lights, from the app; none in full screen, where
+   the buttons are not there). */
+html.mac-app.mac-titlebar .app {
+  top: 0;
+  height: 100dvh;
+}
+
+html.mac-titlebar:not(.mac-fullscreen) :is(.wide:not(.sb-hidden), .narrow) .sb-top-bar,
+html.mac-titlebar:not(.mac-fullscreen)
+  :is(.wide.sb-hidden, .narrow)
+  .pane:not(.edge-left, .edge-top)
+  :is(.topbar, .browser-bar, .tool-pane .sheet-head) {
+  padding-left: var(--mac-lights, 76px);
+}
+
+/* Beside the window's buttons the computer's name needs the room: a connection that is fine
+   says so with its dot alone; one that is not still says what is wrong. */
+html.mac-titlebar .sb-host .conn-label:has(.dot.ok) > :is(.conn-sep, .conn-sep + span) {
+  display: none;
+}
+
 /* Plain http to this computer itself is how the app talks to wandr: nothing to fix. */
 html.mac-app .http-note {
   display: none;

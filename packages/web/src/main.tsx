@@ -13,6 +13,7 @@ import { startClock } from './lib/clock';
 import { refractionSupported } from './lib/glass';
 import { openChat, startNav } from './lib/nav';
 import { reportShownChats } from './lib/shell';
+import { startTitlebar } from './lib/titlebar';
 import { creds } from './lib/storage';
 import { startMods } from './lib/mod-runtime';
 import { startTheme } from './lib/theme';
@@ -42,6 +43,7 @@ if (launch.pairCode) {
 }
 startNav();
 reportShownChats();
+startTitlebar();
 
 render(<App />, root);
 

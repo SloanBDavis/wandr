@@ -393,8 +393,8 @@ final class WandrUITests: XCTestCase {
       shot("02-shell-chat")
     }
 
-    /// The page's buttons right under the window's title strip take clicks (at their top
-    /// edge too, where the strip is nearest), and pointing at the context ring names the tokens.
+    /// The page's buttons in the window's top row, where the strip that moves the window is,
+    /// take clicks (near their top edge too), and pointing at the context ring names the tokens.
     func test03MacShellTopButtonsAndHover() throws {
       try XCTSkipIf(stateHome == nil, "needs PC_UITEST_HOME")
       launch()
@@ -511,13 +511,44 @@ final class WandrUITests: XCTestCase {
       XCTAssertTrue(shown.waitForExistence(timeout: 10), "the panel did not hear where the browser view is")
     }
 
+    /// No strip over the page: the window's buttons are in the page's top row, in its middle,
+    /// and the row's empty parts move the window as a title bar's would (its buttons take
+    /// their clicks: test03).
+    func test05MacShellTitleRow() throws {
+      try XCTSkipIf(stateHome == nil, "needs PC_UITEST_HOME")
+      launch()
+      XCTAssertTrue(inPage("Message").waitForExistence(timeout: 30), "the page did not get to a chat")
+      let window = app.windows.firstMatch
+      let search = inPage("Search all chats")
+      XCTAssertTrue(search.waitForExistence(timeout: 10), "no sidebar")
+      // The page has told the app where its row is (it does soon after it changes).
+      sleep(2)
+      shot("08-shell-title-row")
+      // The row is 38 points (at actual size), and the sidebar's search field right under it.
+      let close = window.buttons[XCUIIdentifierCloseWindow]
+      XCTAssertTrue(close.exists, "no close button")
+      let middle = close.frame.midY - window.frame.minY
+      XCTAssertEqual(middle, 19, accuracy: 2, "the window's buttons are not in the middle of the page's top row")
+      XCTAssertLessThan(search.frame.minY - window.frame.minY, 52, "a strip is still left above the page")
+
+      // An empty part of the chat's header, past the sidebar's edge: dragging it moves the window.
+      let before = window.frame
+      let start = window.coordinate(withNormalizedOffset: .zero)
+        .withOffset(CGVector(dx: search.frame.maxX - before.minX + 48, dy: 19))
+      start.press(forDuration: 0.3, thenDragTo: start.withOffset(CGVector(dx: 80, dy: 50)))
+      sleep(1)
+      let after = window.frame
+      XCTAssertEqual(after.minX - before.minX, 80, accuracy: 6, "dragging the header did not move the window")
+      XCTAssertEqual(after.minY - before.minY, 50, accuracy: 6, "dragging the header did not move the window")
+    }
+
     func test02MacShellPairAPhone() throws {
       try XCTSkipIf(stateHome == nil, "needs PC_UITEST_HOME")
       launch()
       XCTAssertTrue(inPage("Message").waitForExistence(timeout: 30), "the page did not get to a chat")
-      // The page's own button, at the top of the sidebar: it asks the app for the QR code.
-      let pair = inPage("Pair a phone")
-      XCTAssertTrue(pair.waitForExistence(timeout: 10), "no Pair a phone button in the page")
+      // The menu's item (the page's top row has the window's buttons where its own was).
+      let pair = app.menuItems["Pair a Phone…"]
+      XCTAssertTrue(pair.waitForExistence(timeout: 10), "no Pair a Phone… in the menu")
       pair.click()
       wait("pair-phone-qr", 15)
       let code = el("pair-wandr")

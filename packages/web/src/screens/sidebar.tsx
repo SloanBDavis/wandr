@@ -12,6 +12,7 @@ import { moveInList } from '../lib/keys';
 import { paneLabel } from '../lib/mods';
 import { MAX_PANES, openBeside, openChat, openIds, openNew, panes, route, savedIds } from '../lib/nav';
 import { canPairPhone, pairPhone } from '../lib/shell';
+import { titlebarInline } from '../lib/titlebar';
 import { conn, host, isDemo, queueHeld, sessions, sessionsLoaded } from '../lib/state';
 import { basename, relTime } from '../lib/util';
 import { SESSION_DRAG, closeDrawer, compact, desktop, sessionDragging, wide } from '../ui/drawer';
@@ -470,7 +471,9 @@ export function Sidebar(): JSX.Element {
           </button>
         )}
         <span class="spacer" />
-        {canPairPhone() && (
+        {/* With the window's buttons in this row (lib/titlebar.ts) there is no room for it:
+            the app's menu has it, and ⇧⌘P. */}
+        {canPairPhone() && !titlebarInline.value && (
           <GlassButton
             icon="qr"
             label="Pair a phone"
