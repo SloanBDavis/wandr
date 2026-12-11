@@ -27,11 +27,11 @@ packages:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.7.1"
+    MARKETING_VERSION: "0.8.0"
     # The full version, a beta's included (0.7.0-beta.3), as the app's updater reads it
     # (Info.plist WandrVersion). CFBundleShortVersionString stays numbers only.
     WANDR_VERSION: "$(MARKETING_VERSION)"
-    CURRENT_PROJECT_VERSION: "28"
+    CURRENT_PROJECT_VERSION: "29"
     CODE_SIGN_STYLE: Automatic
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     DEAD_CODE_STRIPPING: YES

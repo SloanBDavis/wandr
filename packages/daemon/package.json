@@ -1,6 +1,6 @@
 {
   "name": "wandr",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "private": true,
   "description": "Host daemon for wandr: your terminal, Claude Code and Codex as a native-feeling chat on your phone.",
   "license": "MIT",
