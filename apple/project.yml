@@ -27,7 +27,7 @@ packages:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.8.0"
+    MARKETING_VERSION: "0.8.1"
     # The full version, a beta's included (0.7.0-beta.3), as the app's updater reads it
     # (Info.plist WandrVersion). CFBundleShortVersionString stays numbers only.
     WANDR_VERSION: "$(MARKETING_VERSION)"
