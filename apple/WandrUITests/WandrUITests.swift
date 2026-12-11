@@ -517,10 +517,15 @@ final class WandrUITests: XCTestCase {
     func test05MacShellTitleRow() throws {
       try XCTSkipIf(stateHome == nil, "needs PC_UITEST_HOME")
       launch()
-      XCTAssertTrue(inPage("Message").waitForExistence(timeout: 30), "the page did not get to a chat")
-      let window = app.windows.firstMatch
       let search = inPage("Search all chats")
-      XCTAssertTrue(search.waitForExistence(timeout: 10), "no sidebar")
+      XCTAssertTrue(search.waitForExistence(timeout: 30), "the page did not show the sidebar")
+      // The app opens the chat an earlier test left open (a browser panel): a new chat, from
+      // the sidebar's compose button, in the row too.
+      let compose = inPage("New chat")
+      XCTAssertTrue(compose.waitForExistence(timeout: 10), "no New chat button")
+      compose.click()
+      XCTAssertTrue(inPage("Message").waitForExistence(timeout: 10), "the New chat button did not open a new chat")
+      let window = app.windows.firstMatch
       // The page has told the app where its row is (it does soon after it changes).
       sleep(2)
       shot("08-shell-title-row")
